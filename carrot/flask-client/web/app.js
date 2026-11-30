@@ -211,47 +211,67 @@ function toast(message, kind) {
   toastTimer = setTimeout(function () { el.toast.hidden = true; }, 4200);
 }
 
+function stripErrorCodes(text) {
+  return String(text || '')
+    .replace(/\berrorCode\s*[=:]\s*\d+\b/gi, '')
+    .replace(/\bHTTP\s*\d{3}\b/gi, '')
+    .replace(/\b(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH)\b/gi, '')
+    .replace(/\bWinError\s*\d+\b/gi, '')
+    .replace(/\berror\s*code\s*[=:]?\s*\d+\b/gi, '')
+    .replace(/\s*\|\s*ответ:\s*.*$/i, '')
+    .replace(/\s*\[[^\]]*\]\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s.:;—\-]+|[\s.:;—\-]+$/g, '')
+    .trim();
+}
+
 function humanizeError(err) {
   const raw = err && err.message ? String(err.message) : String(err || 'Неизвестная ошибка');
   const lower = raw.toLowerCase();
   var title = 'Не удалось выполнить действие';
-  var message = raw;
+  var message = stripErrorCodes(raw) || 'Что-то пошло не так. Попробуй ещё раз.';
   var hint = '';
 
-  if (/econnrefused|connection refused|никто не слушает|10061|actively refused/.test(lower)) {
+  if (/econnrefused|connection refused|никто не слушает|10061|actively refused|нет связи с carrot/.test(lower)) {
     title = 'Нет связи с Carrot';
-    message = 'По этому адресу REST не отвечает.';
-    hint = 'Проверь IP:порт и что Carrot Server запущен (не 8088 / не WS).';
-  } else if (/timed?\s*out|timeout|etagain|etimedout/.test(lower)) {
-    title = 'Превышено время ожидания';
+    message = 'По этому адресу сервер не отвечает.';
+    hint = 'Проверь IP и порт, и что Carrot Server запущен.';
+  } else if (/timed?\s*out|timeout|etagain|etimedout|слишком долго не отвечает/.test(lower)) {
+    title = 'Долго нет ответа';
     message = 'Carrot слишком долго не отвечает.';
-    hint = 'Проверь сеть и повтори.';
-  } else if (/401|неавториз|unauthorized|login|password|парол|логин/.test(lower) && /auth|token|jwt|подключ/.test(lower)) {
+    hint = 'Проверь сеть и адрес, затем повтори.';
+  } else if (/401|403|неавториз|unauthorized|forbidden|логин|парол|нет доступа/.test(lower)) {
     title = 'Ошибка входа';
-    message = 'Не удалось войти в API.';
+    message = 'Не удалось войти в Carrot.';
     hint = 'Проверь логин и пароль.';
   } else if (/cors|failed to fetch|networkerror|сеть:/.test(lower)) {
     title = 'Сетевая ошибка';
-    message = 'Нет связи с локальным UI или с Carrot.';
+    message = 'Нет связи с приложением или с Carrot.';
     hint = 'Запусти web.cmd и открой страницу с него.';
-  } else if (/не json|html — веб-интерфейс|не rest/.test(lower)) {
+  } else if (/не json|html|не rest|веб-страница/.test(lower)) {
     title = 'Неверный адрес';
-    message = 'Это не REST API Carrot.';
-    hint = 'Нужен порт REST, не 8088.';
+    message = 'Это не адрес REST API Carrot.';
+    hint = 'Нужен порт REST, обычно не 8088.';
   } else if (/404|не найден|not found/.test(lower)) {
     title = 'Не найдено';
-    message = 'Объект или путь API не найден.';
-  } else if (/папк|media folder|файл не найден/.test(lower)) {
+    message = 'Нужный объект или путь в Carrot не найден.';
+  } else if (/405|не поддерживает это действие/.test(lower)) {
+    title = 'Действие недоступно';
+    message = 'Carrot не поддерживает это действие.';
+  } else if (/папк|media folder|файл не найден|медиа/.test(lower)) {
     title = 'Проблема с медиа';
-    message = raw;
-    hint = 'Папка в Настройках и имена в Excel.';
+    message = stripErrorCodes(raw) || 'Не удалось обработать медиафайл.';
+    hint = 'Проверь выбранную папку и имена файлов в Excel.';
   } else if (/excel|openpyxl|xlrd|xlsx|\.xls/.test(lower)) {
     title = 'Ошибка Excel';
-    message = raw;
-    hint = 'Подходят .xlsx, .xlsm, .xltx и .xls. Колонки: имя | переменные | External id.';
+    message = stripErrorCodes(raw) || 'Не удалось прочитать Excel-файл.';
+    hint = 'Подходят .xlsx, .xlsm, .xltx и .xls.';
+  } else if (/^http\s*\d{3}\b/i.test(raw.trim()) || /^errorcode\b/i.test(raw.trim())) {
+    title = 'Ошибка Carrot';
+    message = 'Carrot отклонил запрос. Попробуй ещё раз.';
   }
 
-  return { title: title, message: message, detail: raw === message ? '' : raw, hint: hint };
+  return { title: title, message: message, detail: '', hint: hint };
 }
 
 function showFeedback(opts) {
@@ -305,11 +325,15 @@ function showError(titleOrErr, errOrMessage) {
     const h = humanizeError(errOrMessage);
     title = String(titleOrErr || h.title);
     message = h.message;
-    detail = errOrMessage.detail || h.detail || String(errOrMessage.message || errOrMessage);
+    detail = '';
     hint = h.hint;
+    if (errOrMessage.detail && typeof errOrMessage.detail === 'string') {
+      // Детали импорта (строки Excel) — без технических кодов.
+      detail = stripErrorCodes(errOrMessage.detail);
+    }
   } else {
     title = String(titleOrErr || 'Ошибка');
-    message = String(errOrMessage || '');
+    message = stripErrorCodes(errOrMessage || '') || String(errOrMessage || '');
   }
 
   showFeedback({ kind: 'err', title: title, message: message, detail: detail, hint: hint });
@@ -398,10 +422,10 @@ async function api(method, path, body) {
   var json = null;
   try { json = text ? JSON.parse(text) : null; }
   catch (e) {
-    throw new Error('Ответ сервера не JSON (HTTP ' + res.status + ')');
+    throw new Error('Сервер вернул неожиданный ответ');
   }
   if (!res.ok || (json && json.ok === false)) {
-    throw new Error((json && json.error) || ('HTTP ' + res.status));
+    throw new Error((json && json.error) || 'Не удалось выполнить запрос');
   }
   return json;
 }
@@ -855,9 +879,9 @@ async function uploadMediaFile(file) {
   const text = await res.text();
   var json = null;
   try { json = text ? JSON.parse(text) : null; }
-  catch (e) { throw new Error('Ответ сервера не JSON (HTTP ' + res.status + ')'); }
+  catch (e) { throw new Error('Сервер вернул неожиданный ответ'); }
   if (!res.ok || (json && json.ok === false)) {
-    throw new Error((json && json.error) || ('HTTP ' + res.status));
+    throw new Error((json && json.error) || 'Не удалось загрузить медиафайл');
   }
   const asset = json.asset || {};
   const mediaValue = json.mediaValue || encodeMediaValue(asset.id, asset.name || file.name);
@@ -2744,9 +2768,9 @@ async function importEventsFromExcel(file) {
       const text = res.text;
       var parsed = null;
       try { parsed = text ? JSON.parse(text) : null; }
-      catch (e) { throw new Error('Ответ сервера не JSON (HTTP ' + res.status + ')'); }
+      catch (e) { throw new Error('Сервер вернул неожиданный ответ'); }
       if (!res.ok || (parsed && parsed.ok === false)) {
-        const err = new Error((parsed && parsed.error) || ('HTTP ' + res.status));
+        const err = new Error((parsed && parsed.error) || 'Не удалось импортировать Excel');
         const missing = (parsed && parsed.media &&
           (parsed.media.missing || parsed.media.warnings)) || [];
         if (missing.length) {
@@ -2881,185 +2905,3 @@ document.addEventListener('click', function (event) {
     menu.removeAttribute('open');
   }
 });
-
-/* ===== DEV traffic panel ===== */
-(function initDevTrafficPanel() {
-  const panel = document.getElementById('devTrafficPanel');
-  const fab = document.getElementById('devTrafficFab');
-  const listEl = document.getElementById('devTrafficList');
-  const detailEl = document.getElementById('devTrafficDetail');
-  const statsEl = document.getElementById('devTrafficStats');
-  const pauseBtn = document.getElementById('devTrafficPauseBtn');
-  const clearBtn = document.getElementById('devTrafficClearBtn');
-  const closeBtn = document.getElementById('devTrafficCloseBtn');
-  const uiCb = document.getElementById('devTrafficUi');
-  const carrotCb = document.getElementById('devTrafficCarrot');
-  if (!panel || !fab || !listEl || !detailEl) return;
-
-  const OPEN_KEY = 'carrot-dev-traffic-open';
-  var entriesById = Object.create(null);
-  var order = [];
-  var selectedId = null;
-  var paused = false;
-  var timer = null;
-
-  function wantOpen() {
-    try {
-      if (localStorage.getItem(OPEN_KEY) === '1') return true;
-    } catch (e) { /* ignore */ }
-    return /(?:^|[?&])dev=1(?:&|$)/.test(location.search);
-  }
-
-  function setOpen(open) {
-    panel.hidden = !open;
-    fab.hidden = !!open;
-    try { localStorage.setItem(OPEN_KEY, open ? '1' : '0'); } catch (e) { /* ignore */ }
-    if (open) startPoll();
-    else stopPoll();
-  }
-
-  function stopPoll() {
-    if (timer) { clearInterval(timer); timer = null; }
-  }
-
-  function startPoll() {
-    stopPoll();
-    poll();
-    timer = setInterval(poll, 1000);
-  }
-
-  function channelAllowed(ch) {
-    if (ch === 'ui') return !uiCb || uiCb.checked;
-    if (ch === 'carrot') return !carrotCb || carrotCb.checked;
-    return true;
-  }
-
-  function statusClass(st) {
-    if (st == null) return 'dev-st-err';
-    if (st >= 200 && st < 400) return 'dev-st-ok';
-    return 'dev-st-err';
-  }
-
-  function shortUrl(url) {
-    if (!url) return '';
-    try {
-      const u = new URL(url, location.origin);
-      return u.pathname + (u.search ? '?…' : '');
-    } catch (e) {
-      return String(url).slice(0, 80);
-    }
-  }
-
-  function renderList() {
-    listEl.innerHTML = '';
-    order.forEach(function (id) {
-      const e = entriesById[id];
-      if (!e || !channelAllowed(e.channel)) return;
-      const li = document.createElement('li');
-      if (id === selectedId) li.className = 'active';
-      li.dataset.id = id;
-      const ch = document.createElement('span');
-      ch.className = 'dev-ch' + (e.channel === 'ui' ? ' ui' : '');
-      ch.textContent = e.channel || '?';
-      const st = document.createElement('span');
-      st.className = statusClass(e.status);
-      st.textContent = ' ' + (e.status != null ? e.status : 'ERR') + ' ';
-      const meta = document.createElement('span');
-      meta.className = 'dev-meta';
-      meta.textContent = (e.method || '') + ' ' + shortUrl(e.url) +
-        (e.durationMs != null ? ' · ' + e.durationMs + 'ms' : '') +
-        (e.note ? ' · ' + e.note : '') +
-        (e.error ? ' · ' + e.error : '');
-      li.appendChild(ch);
-      li.appendChild(st);
-      li.appendChild(meta);
-      li.addEventListener('click', function () {
-        selectedId = id;
-        renderList();
-        renderDetail(e);
-      });
-      listEl.appendChild(li);
-    });
-  }
-
-  function renderDetail(e) {
-    if (!e) {
-      detailEl.textContent = 'Выбери запрос слева';
-      return;
-    }
-    const payload = {
-      id: e.id,
-      ts: e.ts ? new Date(e.ts * 1000).toISOString() : null,
-      channel: e.channel,
-      method: e.method,
-      url: e.url,
-      status: e.status,
-      durationMs: e.durationMs,
-      note: e.note,
-      error: e.error,
-      requestHeaders: e.requestHeaders,
-      requestBody: e.requestBody,
-      responseHeaders: e.responseHeaders,
-      responseBody: e.responseBody
-    };
-    detailEl.textContent = JSON.stringify(payload, null, 2);
-  }
-
-  function mergeEntries(list) {
-    (list || []).forEach(function (e) {
-      if (!e || !e.id) return;
-      if (!entriesById[e.id]) order.unshift(e.id);
-      entriesById[e.id] = e;
-    });
-    if (order.length > 400) {
-      const drop = order.splice(400);
-      drop.forEach(function (id) { delete entriesById[id]; });
-    }
-  }
-
-  async function poll() {
-    if (paused || panel.hidden) return;
-    try {
-      const data = await api('GET', '/api/dev/traffic?limit=120');
-      mergeEntries(data.entries || []);
-      if (statsEl && data.stats) {
-        statsEl.textContent = 'всего ' + data.stats.total +
-          ' · ui ' + data.stats.ui +
-          ' · carrot ' + data.stats.carrot;
-      }
-      renderList();
-      if (selectedId && entriesById[selectedId]) renderDetail(entriesById[selectedId]);
-    } catch (err) {
-      if (statsEl) statsEl.textContent = 'ошибка опроса: ' + (err.message || err);
-    }
-  }
-
-  fab.addEventListener('click', function () { setOpen(true); });
-  if (closeBtn) closeBtn.addEventListener('click', function () { setOpen(false); });
-  if (pauseBtn) {
-    pauseBtn.addEventListener('click', function () {
-      paused = !paused;
-      pauseBtn.textContent = paused ? 'Продолжить' : 'Пауза';
-      if (!paused) poll();
-    });
-  }
-  if (clearBtn) {
-    clearBtn.addEventListener('click', async function () {
-      try {
-        await api('POST', '/api/dev/traffic/clear', {});
-        entriesById = Object.create(null);
-        order = [];
-        selectedId = null;
-        renderList();
-        renderDetail(null);
-        toast('DEV-лог очищен', 'ok');
-      } catch (err) {
-        showError('Не удалось очистить DEV-лог', err);
-      }
-    });
-  }
-  if (uiCb) uiCb.addEventListener('change', renderList);
-  if (carrotCb) carrotCb.addEventListener('change', renderList);
-
-  setOpen(wantOpen());
-})();

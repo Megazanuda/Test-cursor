@@ -39,6 +39,21 @@ ERROR_NAMES: dict[int, str] = {
     99: "Unknown",
 }
 
+# Понятные тексты для UI (без номеров errorCode).
+ERROR_MESSAGES: dict[int, str] = {
+    1: "Carrot не смог выполнить действие",
+    2: "Не удалось загрузить файл в Carrot",
+    31: "Нет доступных движков Carrot",
+    32: "У шаблона нет содержимого",
+    41: "Объект сейчас используется и его нельзя изменить",
+    42: "Такой объект уже есть",
+    43: "Некорректное имя",
+    44: "Объект не найден",
+    45: "Недопустимое состояние объекта",
+    46: "Некорректное значение",
+    99: "Неизвестная ошибка Carrot",
+}
+
 
 class CarrotError(Exception):
     """Доменная или транспортная ошибка Carrot API."""
@@ -747,11 +762,22 @@ def _wrap_net_error(err: BaseException, url: str) -> CarrotError:
         )
     elif re.search(r"CERT|UNABLE_TO_VERIFY|SSL", code + detail, re.I):
         hint = " HTTPS с самоподписанным сертификатом. Добавь в .env CARROT_INSECURE_TLS=1"
-    return CarrotError(
-        f"Сеть: {(code + ' — ') if code else ''}{detail} [{url}]{hint}",
-        url=url,
-        code=str(code) if code else "",
-    )
+    if refused:
+        msg = "Нет связи с Carrot" + (hint or ". Проверь адрес и что сервер запущен.")
+    elif code in ("ENOTFOUND", "EAI_AGAIN") or "Name or service not known" in detail:
+        msg = "Имя хоста не найдено. Проверь адрес Carrot."
+    elif "timed out" in detail.lower() or code == "ETIMEDOUT":
+        msg = "Carrot слишком долго не отвечает. Проверь сеть и адрес."
+    elif re.search(r"CERT|UNABLE_TO_VERIFY|SSL", code + detail, re.I):
+        msg = (
+            "Проблема с HTTPS-сертификатом. "
+            "Для самоподписанного сертификата добавь в .env CARROT_INSECURE_TLS=1."
+        )
+    else:
+        msg = "Нет связи с Carrot. Проверь адрес и сеть."
+        if hint:
+            msg = msg.rstrip(".") + "." + hint
+    return CarrotError(msg.strip(), url=url, code=str(code) if code else "")
 
 
 class CarrotClient:
@@ -1003,28 +1029,37 @@ class CarrotClient:
                             response_body=preview,
                             error="non-JSON response",
                         )
-                        raise CarrotError(
-                            f"Ответ не JSON (HTTP {res.status_code}, Content-Type: {ctype}). "
-                            + (
-                                "Это HTML — веб-интерфейс Carrot, не REST. Порт веб-плейлиста "
-                                "(часто 8088) сюда не подходит; нужен отдельный URL REST API "
-                                "из документации (/api + JWT). "
-                                if looks_html
-                                else ""
+                        if looks_html:
+                            msg = (
+                                "Это не REST API Carrot, а веб-страница. "
+                                "Укажи адрес REST (часто порт 5001), а не веб-плейлист (8088)."
                             )
-                            + f"URL: {url} | начало ответа: {preview}",
+                        else:
+                            msg = "Carrot вернул неожиданный ответ. Проверь адрес REST API."
+                        raise CarrotError(
+                            msg,
                             http_status=res.status_code,
                             url=url,
                         )
 
                 if not res.ok:
                     preview = re.sub(r"\s+", " ", text)[:220] if text else ""
-                    hint = ""
-                    if res.status_code == 404:
-                        hint = (
-                            " Путь не найден. В .env нужен http://хост:порт/api — "
-                            "без /auth/generate на конце и без второго /api."
+                    code = res.status_code
+                    if code == 401 or code == 403:
+                        msg = "Нет доступа к Carrot. Проверь логин и пароль."
+                    elif code == 404:
+                        msg = (
+                            "Запрошенный объект или путь не найден. "
+                            "Проверь адрес REST: http://хост:порт/api."
                         )
+                    elif code == 405:
+                        msg = "Carrot не поддерживает это действие по выбранному пути."
+                    elif code == 400:
+                        msg = "Carrot отклонил запрос: некорректные данные."
+                    elif code >= 500:
+                        msg = "Сервер Carrot временно недоступен. Попробуй позже."
+                    else:
+                        msg = "Carrot отклонил запрос."
                     self._emit_traffic(
                         method=method,
                         url=url,
@@ -1034,14 +1069,9 @@ class CarrotClient:
                         request_body=body,
                         response_headers=dict(res.headers),
                         response_body=json_data if json_data is not None else preview,
-                        error=f"HTTP {res.status_code}",
+                        error=msg,
                     )
-                    raise CarrotError(
-                        f"HTTP {res.status_code} {res.reason} [{method} {url}]{hint}"
-                        + (f" | ответ: {preview}" if preview else ""),
-                        http_status=res.status_code,
-                        url=url,
-                    )
+                    raise CarrotError(msg, http_status=res.status_code, url=url)
 
                 data = json_data.get("data") if isinstance(json_data, dict) else None
 
@@ -1050,6 +1080,11 @@ class CarrotClient:
                     and isinstance(data.get("errorCode"), int)
                     and data["errorCode"] != 0
                 ):
+                    desc = str(data.get("description") or "").strip()
+                    msg = ERROR_MESSAGES.get(data["errorCode"]) or "Ошибка Carrot"
+                    if desc and desc.lower() not in msg.lower():
+                        # Описание API часто полезно, но без номера кода.
+                        msg = f"{msg}: {desc}"
                     self._emit_traffic(
                         method=method,
                         url=url,
@@ -1059,13 +1094,12 @@ class CarrotClient:
                         request_body=body,
                         response_headers=dict(res.headers),
                         response_body=json_data,
-                        error=f"errorCode={data['errorCode']}",
+                        error=msg,
                     )
                     raise CarrotError(
-                        f"Carrot {ERROR_NAMES.get(data['errorCode'], data['errorCode'])}: "
-                        f"{data.get('description') or ''}",
+                        msg,
                         error_code=data["errorCode"],
-                        description=data.get("description"),
+                        description=msg,
                     )
 
                 self._emit_traffic(
@@ -1591,7 +1625,7 @@ class CarrotClient:
             if isinstance(err, CarrotError) and err.error_code:
                 raise err
             if r.get("httpStatus") and r["httpStatus"] not in (404, 405):
-                raise err or CarrotError(f"HTTP {r['httpStatus']}")
+                raise err or CarrotError("Не удалось создать ивент")
             need_ws.append(ev)
 
         if need_ws:
@@ -1816,8 +1850,7 @@ class CarrotClient:
 
             if res.status_code not in (200, 201):
                 raise CarrotError(
-                    f"TUS create failed HTTP {res.status_code}: "
-                    f"{(res.text or '')[:220]}",
+                    "Не удалось начать загрузку медиафайла в Carrot",
                     http_status=res.status_code,
                     url=create_url,
                 )
@@ -1836,7 +1869,7 @@ class CarrotClient:
                     file_id = ""
             if not file_id:
                 raise CarrotError(
-                    "TUS create: нет fileId в Location",
+                    "Carrot не вернул идентификатор загружаемого файла",
                     http_status=res.status_code,
                     url=create_url,
                 )
@@ -1892,8 +1925,7 @@ class CarrotClient:
 
                 if pres.status_code not in (200, 204):
                     raise CarrotError(
-                        f"TUS patch failed HTTP {pres.status_code} @offset={offset}: "
-                        f"{(pres.text or '')[:220]}",
+                        "Не удалось передать медиафайл в Carrot",
                         http_status=pres.status_code,
                         url=patch_url,
                     )
@@ -2027,7 +2059,7 @@ class CarrotClient:
             scanned += 1
             r = self._try_once("GET", "/assets/folder/" + quote(str(fid), safe=""))
             if not r["ok"]:
-                last_err = r.get("message") or f"HTTP {r.get('httpStatus') or '?'}"
+                last_err = r.get("message") or "Не удалось прочитать папку медиа"
                 continue
             folders_ok += 1
             parsed = self._parse_media_folder_payload(r["data"])
