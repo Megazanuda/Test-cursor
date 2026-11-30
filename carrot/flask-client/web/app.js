@@ -266,9 +266,25 @@ function humanizeError(err) {
     title = 'Ошибка Excel';
     message = stripErrorCodes(raw) || 'Не удалось прочитать Excel-файл.';
     hint = 'Подходят .xlsx, .xlsm, .xltx и .xls.';
+  } else if (/external\s*id|уже используется|already\s*exists|одинаковый external/i.test(lower)) {
+    title = 'Повторный External id';
+    message = stripErrorCodes(raw) ||
+      'Такой External id уже используется. Укажи уникальный идентификатор.';
+    hint = 'У каждого ивента должен быть свой External id.';
+  } else if (/ready|используется|нельзя удалить|in\s*use/i.test(lower)) {
+    title = 'Ивент нельзя удалить';
+    message = stripErrorCodes(raw) ||
+      'Ивент сейчас используется. Сначала убери его из эфира / сними Ready.';
   } else if (/^http\s*\d{3}\b/i.test(raw.trim()) || /^errorcode\b/i.test(raw.trim())) {
     title = 'Ошибка Carrot';
     message = 'Carrot отклонил запрос. Попробуй ещё раз.';
+  }
+
+  // Технические дампы (длинные списки HTTP/WS) не показываем.
+  if (/REST:|WebSocket \(|→ HTTP|errorCode=/i.test(raw) || raw.length > 320) {
+    if (!/external|ready|используется|нельзя удалить/i.test(lower)) {
+      message = 'Не удалось выполнить действие. Попробуй ещё раз.';
+    }
   }
 
   return { title: title, message: message, detail: '', hint: hint };
@@ -329,22 +345,44 @@ function showError(titleOrErr, errOrMessage) {
     hint = h.hint;
     if (errOrMessage.detail && typeof errOrMessage.detail === 'string') {
       // Детали импорта (строки Excel) — без технических кодов.
-      detail = stripErrorCodes(errOrMessage.detail);
+      detail = sanitizeDetail(errOrMessage.detail);
     }
   } else {
     title = String(titleOrErr || 'Ошибка');
     message = stripErrorCodes(errOrMessage || '') || String(errOrMessage || '');
   }
 
-  showFeedback({ kind: 'err', title: title, message: message, detail: detail, hint: hint });
+  showFeedback({
+    kind: 'err',
+    title: title,
+    message: message,
+    detail: sanitizeDetail(detail),
+    hint: hint
+  });
 }
 
 function showSuccess(title, message, detail) {
   showFeedback({ kind: 'ok', title: title || 'Готово', message: message || '', detail: detail || '' });
 }
 
+function sanitizeDetail(detail) {
+  const text = stripErrorCodes(detail || '');
+  if (!text) return '';
+  // Не показываем технические трассы REST/WS и XML/JSON-дампы.
+  if (/REST:|WebSocket \(|→ HTTP|errorCode=|<Command|stack trace|traceback/i.test(text)) {
+    return '';
+  }
+  if (text.length > 600) return text.slice(0, 597) + '…';
+  return text;
+}
+
 function showWarning(title, message, detail) {
-  showFeedback({ kind: 'warn', title: title || 'Внимание', message: message || '', detail: detail || '' });
+  showFeedback({
+    kind: 'warn',
+    title: title || 'Внимание',
+    message: stripErrorCodes(message || '') || String(message || ''),
+    detail: sanitizeDetail(detail || '')
+  });
 }
 
 function showLoading(title, sub) {
@@ -1675,10 +1713,20 @@ async function deleteSelected() {
     const deleted = (data && data.deleted) ? data.deleted : [];
     const failed = (data && data.failed) ? data.failed : [];
     if (failed.length) {
+      const lines = failed.map(function (f) {
+        const row = state.rows.find(function (r) { return String(r.id) === String(f.id); });
+        const label = (row && row.name) ? row.name : 'ивент';
+        const h = humanizeError(f.error || 'Не удалось удалить');
+        return '«' + label + '»: ' + h.message;
+      });
+      const unique = [];
+      lines.forEach(function (line) {
+        if (unique.indexOf(line) === -1) unique.push(line);
+      });
       showWarning(
-        'Удаление завершено с ошибками',
-        'Удалено: ' + deleted.length + ', ошибок: ' + failed.length + '.',
-        failed.map(function (f) { return (f.id || '') + ': ' + (f.error || ''); }).join('\n')
+        'Некоторые ивенты не удалены',
+        'Удалено: ' + deleted.length + ', не удалено: ' + failed.length + '.',
+        unique.join('\n')
       );
     } else {
       toast('Удалено: ' + deleted.length, 'ok');

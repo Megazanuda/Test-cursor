@@ -374,8 +374,21 @@ def delete_event_via_ws(
                 m = re.search(r"<Message>([\s\S]*?)</Message>", text) or re.search(
                     r"<Description>([\s\S]*?)</Description>", text
                 )
+                raw = decode_carrot_text(m.group(1) if m else text[:220])
+                if _looks_like_in_use(raw):
+                    raise CarrotError(
+                        "Ивент сейчас используется (например, в состоянии Ready) "
+                        "и его нельзя удалить. Сначала убери его из эфира / сними Ready.",
+                        error_code=41,
+                        description=(
+                            "Ивент сейчас используется (например, в состоянии Ready) "
+                            "и его нельзя удалить. Сначала убери его из эфира / сними Ready."
+                        ),
+                    )
                 raise CarrotError(
-                    "WS ошибка удаления: " + (m.group(1) if m else text[:220])
+                    "Не удалось удалить ивент"
+                    + (f": {raw}" if raw and len(raw) < 160 else ""),
+                    description="Не удалось удалить ивент",
                 )
 
     return sess.run(
@@ -451,13 +464,18 @@ def create_events_via_ws(
                 cur = events[index["i"]] if index["i"] < len(events) else {}
                 raw_msg = m.group(1) if m else text[:260]
                 msg = decode_carrot_text(raw_msg)
-                already = bool(re.search(r"already exists", msg, re.I))
-                raise CarrotError(
-                    f"Не удалось создать «{cur.get('name') or cur.get('id') or '?'}»: "
-                    f"{msg}"
-                    + (" — сервер отклонил как уже существующее" if already else ""),
-                    error_code=42 if already else None,
-                )
+                already = _looks_like_duplicate(msg)
+                if already:
+                    nice = (
+                        f"Не удалось создать «{cur.get('name') or '?'}»: "
+                        "такой External id уже используется. "
+                        "Укажи уникальный идентификатор."
+                    )
+                    raise CarrotError(nice, error_code=42, description=nice)
+                nice = f"Не удалось создать «{cur.get('name') or '?'}»"
+                if msg and len(msg) < 160 and not re.search(r"http\s*\d|errorcode", msg, re.I):
+                    nice = f"{nice}: {msg}"
+                raise CarrotError(nice, description=nice)
 
     return sess.run(
         on_message,
@@ -780,6 +798,163 @@ def _wrap_net_error(err: BaseException, url: str) -> CarrotError:
     return CarrotError(msg.strip(), url=url, code=str(code) if code else "")
 
 
+def _looks_like_duplicate(text: str) -> bool:
+    t = (text or "").lower()
+    return bool(
+        re.search(
+            r"already\s*exists|уже\s*сущест|duplicate|повтор|одинаков|"
+            r"external\s*id|externalid",
+            t,
+        )
+    )
+
+
+def _looks_like_in_use(text: str) -> bool:
+    t = (text or "").lower()
+    return bool(
+        re.search(
+            r"\bin\s*use\b|используется|inuse|ready|в\s*эфире|занят|"
+            r"cannot\s*be\s*deleted|нельзя\s*удал",
+            t,
+        )
+    )
+
+
+def humanize_carrot_api_error(
+    payload: Any = None,
+    *,
+    http_status: Optional[int] = None,
+    fallback_text: str = "",
+) -> tuple[str, Optional[int]]:
+    """
+    Понятный текст ошибки из ответа Carrot / ASP.NET.
+
+    Возвращает (message, error_code?). Не включает HTTP-коды и дампы.
+    """
+    error_code: Optional[int] = None
+    desc = ""
+    data: Any = None
+    if isinstance(payload, dict):
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        if isinstance(data, dict):
+            raw_code = data.get("errorCode")
+            if isinstance(raw_code, int) and raw_code != 0:
+                error_code = raw_code
+            desc = str(
+                data.get("description")
+                or data.get("message")
+                or data.get("title")
+                or ""
+            ).strip()
+        # ASP.NET validation / problem details
+        errors = payload.get("errors") if isinstance(payload.get("errors"), dict) else None
+        if errors:
+            parts: list[str] = []
+            fields: list[str] = []
+            for field, msgs in errors.items():
+                fields.append(str(field))
+                if isinstance(msgs, list):
+                    for m in msgs:
+                        if m:
+                            parts.append(str(m))
+                elif msgs:
+                    parts.append(str(msgs))
+            if parts:
+                joined = "; ".join(parts)
+                field_blob = " ".join(fields)
+                if _looks_like_duplicate(joined) or _looks_like_duplicate(field_blob):
+                    return (
+                        "Такой External id уже используется. Укажи уникальный идентификатор.",
+                        42,
+                    )
+                return (joined, error_code)
+        title = str(payload.get("title") or "").strip()
+        if title and not desc:
+            desc = title
+
+    if error_code is not None:
+        base = ERROR_MESSAGES.get(error_code) or "Ошибка Carrot"
+        if error_code == 42 or _looks_like_duplicate(desc):
+            if re.search(r"external", desc, re.I) or "external" in (fallback_text or "").lower():
+                return (
+                    "Такой External id уже используется. Укажи уникальный идентификатор.",
+                    42,
+                )
+            return ("Такой объект уже есть в Carrot.", 42)
+        if error_code == 41 or _looks_like_in_use(desc):
+            return (
+                "Ивент сейчас используется (например, в состоянии Ready) и его нельзя удалить. "
+                "Сначала убери его из эфира / сними Ready.",
+                41,
+            )
+        if desc and desc.lower() not in base.lower():
+            # Без сырых английских машинных фраз, если есть наш шаблон.
+            if not re.search(r"errorcode|http\s*\d|stack|exception", desc, re.I):
+                return (f"{base}: {desc}", error_code)
+        return (base, error_code)
+
+    blob = " ".join(x for x in (desc, fallback_text) if x)
+    if _looks_like_duplicate(blob):
+        return (
+            "Такой External id уже используется. Укажи уникальный идентификатор.",
+            42,
+        )
+    if _looks_like_in_use(blob):
+        return (
+            "Ивент сейчас используется и его нельзя удалить. "
+            "Сначала убери его из эфира / сними Ready.",
+            41,
+        )
+
+    if http_status in (401, 403):
+        return ("Нет доступа к Carrot. Проверь логин и пароль.", None)
+    if http_status == 404:
+        return ("Нужный объект или путь в Carrot не найден.", None)
+    if http_status == 405:
+        return ("Carrot не поддерживает это действие.", None)
+    if http_status == 400:
+        return (desc or "Carrot отклонил запрос: некорректные данные.", None)
+    if http_status is not None and http_status >= 500:
+        # 500 от Carrot часто = бизнес-ошибка, а не «сервер упал».
+        if desc:
+            return (desc, None)
+        return ("Carrot не смог выполнить действие. Проверь данные и повтори.", None)
+    if desc:
+        return (desc, None)
+    return ("Carrot отклонил запрос.", None)
+
+
+def humanize_user_error(err: BaseException) -> str:
+    """Короткий текст для UI из любого исключения."""
+    if isinstance(err, CarrotError):
+        text = (err.description or str(err) or "").strip()
+    else:
+        text = str(err or "").strip()
+    if not text:
+        return "Не удалось выполнить действие"
+    # Срезаем старые технические хвосты, если где-то остались.
+    text = re.sub(r"\bHTTP\s*\d{3}\b", "", text, flags=re.I)
+    text = re.sub(r"\berrorCode\s*[=:]?\s*\d+\b", "", text, flags=re.I)
+    text = re.sub(r"\s{2,}", " ", text).strip(" .:;—-")
+    if _looks_like_duplicate(text):
+        return "Такой External id уже используется. Укажи уникальный идентификатор."
+    if _looks_like_in_use(text):
+        return (
+            "Ивент сейчас используется (например, в состоянии Ready) и его нельзя удалить. "
+            "Сначала убери его из эфира / сними Ready."
+        )
+    if re.search(r"не удалось удалить", text, re.I) or re.search(
+        r"REST:|WebSocket\s*\(|→\s*HTTP|<Command", text, re.I
+    ):
+        return (
+            "Не удалось удалить ивент. "
+            "Если он в состоянии Ready — сначала убери его из эфира."
+        )
+    if len(text) > 280:
+        text = text[:277].rstrip() + "…"
+    return text or "Не удалось выполнить действие"
+
+
 class CarrotClient:
     """Минимальный REST-клиент Carrot Broadcast с WS-fallback для create/delete/media."""
 
@@ -1044,22 +1219,11 @@ class CarrotClient:
 
                 if not res.ok:
                     preview = re.sub(r"\s+", " ", text)[:220] if text else ""
-                    code = res.status_code
-                    if code == 401 or code == 403:
-                        msg = "Нет доступа к Carrot. Проверь логин и пароль."
-                    elif code == 404:
-                        msg = (
-                            "Запрошенный объект или путь не найден. "
-                            "Проверь адрес REST: http://хост:порт/api."
-                        )
-                    elif code == 405:
-                        msg = "Carrot не поддерживает это действие по выбранному пути."
-                    elif code == 400:
-                        msg = "Carrot отклонил запрос: некорректные данные."
-                    elif code >= 500:
-                        msg = "Сервер Carrot временно недоступен. Попробуй позже."
-                    else:
-                        msg = "Carrot отклонил запрос."
+                    msg, err_code = humanize_carrot_api_error(
+                        json_data,
+                        http_status=res.status_code,
+                        fallback_text=preview,
+                    )
                     self._emit_traffic(
                         method=method,
                         url=url,
@@ -1071,7 +1235,13 @@ class CarrotClient:
                         response_body=json_data if json_data is not None else preview,
                         error=msg,
                     )
-                    raise CarrotError(msg, http_status=res.status_code, url=url)
+                    raise CarrotError(
+                        msg,
+                        http_status=res.status_code,
+                        error_code=err_code,
+                        description=msg,
+                        url=url,
+                    )
 
                 data = json_data.get("data") if isinstance(json_data, dict) else None
 
@@ -1080,11 +1250,9 @@ class CarrotClient:
                     and isinstance(data.get("errorCode"), int)
                     and data["errorCode"] != 0
                 ):
-                    desc = str(data.get("description") or "").strip()
-                    msg = ERROR_MESSAGES.get(data["errorCode"]) or "Ошибка Carrot"
-                    if desc and desc.lower() not in msg.lower():
-                        # Описание API часто полезно, но без номера кода.
-                        msg = f"{msg}: {desc}"
+                    msg, err_code = humanize_carrot_api_error(
+                        json_data, http_status=res.status_code
+                    )
                     self._emit_traffic(
                         method=method,
                         url=url,
@@ -1098,7 +1266,7 @@ class CarrotClient:
                     )
                     raise CarrotError(
                         msg,
-                        error_code=data["errorCode"],
+                        error_code=err_code if err_code is not None else data["errorCode"],
                         description=msg,
                     )
 
@@ -1260,34 +1428,59 @@ class CarrotClient:
             {"method": "DELETE", "path": f"/events/{enc}", "body": None},
         ]
 
-        tried: list[str] = []
+        last_err: Optional[BaseException] = None
         for a in rest_attempts:
             r = self._try_once(a["method"], a["path"], a["body"])
-            tried.append(
-                f"{a['method']} {a['path']} → "
-                + ("OK" if r["ok"] else f"HTTP {r.get('httpStatus') or '?'}")
-            )
             if r["ok"]:
                 self.invalidate_events_cache()
                 return r["data"]
             err = r.get("error")
-            if isinstance(err, CarrotError) and err.error_code:
+            if isinstance(err, Exception):
+                last_err = err
+            if isinstance(err, CarrotError) and err.error_code in (41, 42, 44):
+                raise err
+            # Понятная бизнес-ошибка (не 404/405) — сразу пользователю.
+            if (
+                isinstance(err, CarrotError)
+                and r.get("httpStatus")
+                and r["httpStatus"] not in (404, 405)
+                and (
+                    err.error_code
+                    or _looks_like_in_use(str(err))
+                    or _looks_like_duplicate(str(err))
+                )
+            ):
                 raise err
             if r.get("httpStatus") and r["httpStatus"] not in (404, 405):
-                raise err  # type: ignore[misc]
+                # Не технический дамп — короткий humanize.
+                raise CarrotError(
+                    humanize_user_error(err if isinstance(err, Exception) else CarrotError("Не удалось удалить ивент")),
+                    http_status=r.get("httpStatus"),
+                    error_code=err.error_code if isinstance(err, CarrotError) else None,
+                    description=humanize_user_error(
+                        err if isinstance(err, Exception) else CarrotError("Не удалось удалить ивент")
+                    ),
+                )
 
         try:
             ws_result = self.delete_event_via_websocket(event_id)
             self.invalidate_events_cache()
             return ws_result
         except Exception as ws_err:
-            raise CarrotError(
-                "Не удалось удалить событие через REST и WebSocket. "
-                f"REST: {'; '.join(tried)}. "
-                f"WebSocket ({self.ws_url or 'нет URL'}): {ws_err}. "
-                "Проверь, что порт 24710 доступен с этой машины (CARROT_WS_URL).",
-                http_status=405,
-            ) from ws_err
+            if isinstance(ws_err, CarrotError) and ws_err.error_code:
+                raise ws_err
+            msg = humanize_user_error(ws_err if isinstance(ws_err, Exception) else last_err or CarrotError(""))
+            if _looks_like_in_use(msg) or _looks_like_in_use(str(ws_err)):
+                msg = (
+                    "Ивент сейчас используется (например, в состоянии Ready) "
+                    "и его нельзя удалить. Сначала убери его из эфира / сними Ready."
+                )
+            elif not msg or "websocket" in msg.lower() or "http" in msg.lower():
+                msg = (
+                    "Не удалось удалить ивент. "
+                    "Если он в состоянии Ready — сначала убери его из эфира."
+                )
+            raise CarrotError(msg, description=msg, http_status=405) from ws_err
 
     deleteEvent = delete_event
 
@@ -1581,6 +1774,20 @@ class CarrotClient:
                     "variables": variables,
                 }
             )
+
+        seen_ext: dict[str, str] = {}
+        for ev in prepared:
+            ext = str(ev.get("externalId") or "").strip()
+            if not ext:
+                continue
+            key = ext.lower()
+            if key in seen_ext:
+                raise ValueError(
+                    f"Одинаковый External id «{ext}» у ивентов "
+                    f"«{seen_ext[key]}» и «{ev.get('name') or '?'}». "
+                    "У каждого ивента должен быть свой External id."
+                )
+            seen_ext[key] = str(ev.get("name") or "?")
 
         created: list[dict[str, Any]] = []
         need_ws: list[dict[str, Any]] = []
@@ -3087,6 +3294,7 @@ __all__ = [
     "ERROR_NAMES",
     "MEDIA_ROOT_FOLDER_ID",
     "decode_carrot_text",
+    "humanize_user_error",
     "read_excel_rows",
     "rows_to_event_drafts",
     "resolve_media_in_drafts",

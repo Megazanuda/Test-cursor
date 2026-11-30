@@ -26,6 +26,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from carrot_client import (
     CarrotClient,
     CarrotError,
+    humanize_user_error,
     is_media_type,
     media_files_needed,
     read_excel_rows,
@@ -211,13 +212,7 @@ def ensure_client(creds: Optional[dict[str, Any]] = None) -> CarrotClient:
 
 def err_payload(err: BaseException) -> dict[str, Any]:
     """Текст для UI: без HTTP/errorCode и технических хвостов."""
-    if isinstance(err, CarrotError):
-        msg = (err.description or str(err) or "").strip()
-    else:
-        msg = str(err).strip() if err else ""
-    if not msg:
-        msg = "Не удалось выполнить действие"
-    return {"ok": False, "error": msg}
+    return {"ok": False, "error": humanize_user_error(err)}
 
 
 @app.errorhandler(Exception)
@@ -759,7 +754,7 @@ def api_events_delete():
             client.delete_event(event_id)
             deleted.append(event_id)
         except Exception as err:  # noqa: BLE001
-            failed.append({"id": event_id, "error": str(err)})
+            failed.append({"id": event_id, "error": humanize_user_error(err)})
     return jsonify({"ok": True, "deleted": deleted, "failed": failed})
 
 
