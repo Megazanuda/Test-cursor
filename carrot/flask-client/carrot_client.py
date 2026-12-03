@@ -377,12 +377,14 @@ def delete_event_via_ws(
                 raw = decode_carrot_text(m.group(1) if m else text[:220])
                 if _looks_like_in_use(raw):
                     raise CarrotError(
-                        "Ивент сейчас используется (например, в состоянии Ready) "
-                        "и его нельзя удалить. Сначала убери его из эфира / сними Ready.",
+                        "Ивент сейчас используется в Carrot и его нельзя удалить. "
+                        "Если он в эфире (Active) — сначала снимите с эфира. "
+                        "Если в Ready — выгрузите и повторите удаление.",
                         error_code=41,
                         description=(
-                            "Ивент сейчас используется (например, в состоянии Ready) "
-                            "и его нельзя удалить. Сначала убери его из эфира / сними Ready."
+                            "Ивент сейчас используется в Carrot и его нельзя удалить. "
+                            "Если он в эфире (Active) — сначала снимите с эфира. "
+                            "Если в Ready — выгрузите и повторите удаление."
                         ),
                     )
                 raise CarrotError(
@@ -883,8 +885,9 @@ def humanize_carrot_api_error(
             return ("Такой объект уже есть в Carrot.", 42)
         if error_code == 41 or _looks_like_in_use(desc):
             return (
-                "Ивент сейчас используется (например, в состоянии Ready) и его нельзя удалить. "
-                "Сначала убери его из эфира / сними Ready.",
+                "Ивент сейчас используется в Carrot и его нельзя удалить. "
+                "Active (в эфире) удалять нельзя — сначала снимите с эфира. "
+                "Ready можно выгрузить и удалить.",
                 41,
             )
         if desc and desc.lower() not in base.lower():
@@ -901,8 +904,9 @@ def humanize_carrot_api_error(
         )
     if _looks_like_in_use(blob):
         return (
-            "Ивент сейчас используется и его нельзя удалить. "
-            "Сначала убери его из эфира / сними Ready.",
+            "Ивент сейчас используется в Carrot и его нельзя удалить. "
+            "Active (в эфире) удалять нельзя — сначала снимите с эфира. "
+            "Ready можно выгрузить и удалить.",
             41,
         )
 
@@ -938,17 +942,18 @@ def humanize_user_error(err: BaseException) -> str:
     text = re.sub(r"\s{2,}", " ", text).strip(" .:;—-")
     if _looks_like_duplicate(text):
         return "Такой External id уже используется. Укажи уникальный идентификатор."
-    if _looks_like_in_use(text):
+    if _looks_like_in_use(text) or re.search(r"\bactive\b|в эфире", text, re.I):
         return (
-            "Ивент сейчас используется (например, в состоянии Ready) и его нельзя удалить. "
-            "Сначала убери его из эфира / сними Ready."
+            "Ивент сейчас используется в Carrot и его нельзя удалить. "
+            "Active (в эфире) удалять нельзя — сначала снимите с эфира. "
+            "Ready можно выгрузить и удалить."
         )
     if re.search(r"не удалось удалить", text, re.I) or re.search(
         r"REST:|WebSocket\s*\(|→\s*HTTP|<Command", text, re.I
     ):
         return (
             "Не удалось удалить ивент. "
-            "Если он в состоянии Ready — сначала убери его из эфира."
+            "Active удалять нельзя; для Ready сначала выгрузите его."
         )
     if len(text) > 280:
         text = text[:277].rstrip() + "…"
@@ -1472,13 +1477,14 @@ class CarrotClient:
             msg = humanize_user_error(ws_err if isinstance(ws_err, Exception) else last_err or CarrotError(""))
             if _looks_like_in_use(msg) or _looks_like_in_use(str(ws_err)):
                 msg = (
-                    "Ивент сейчас используется (например, в состоянии Ready) "
-                    "и его нельзя удалить. Сначала убери его из эфира / сними Ready."
+                    "Ивент сейчас используется в Carrot и его нельзя удалить. "
+                    "Active удалять нельзя — сначала снимите с эфира. "
+                    "Ready можно выгрузить и удалить."
                 )
             elif not msg or "websocket" in msg.lower() or "http" in msg.lower():
                 msg = (
                     "Не удалось удалить ивент. "
-                    "Если он в состоянии Ready — сначала убери его из эфира."
+                    "Active удалять нельзя; для Ready сначала выгрузите его."
                 )
             raise CarrotError(msg, description=msg, http_status=405) from ws_err
 
@@ -2849,12 +2855,14 @@ class CarrotClient:
         self, usages: list[dict[str, Any]]
     ) -> dict[str, Any]:
         """
-        Снять с эфира (если Active) и выгрузить элементы (Ready/Loading/Active).
+        Выгрузить элементы только в Ready/Loading (status 1–2).
 
-        Возвращает { unloaded: [itemId…], failed: [{itemId, eventId, error}] }.
+        Active (в эфире) не трогаем — такие ивенты удалять нельзя.
+        Возвращает { unloaded: [itemId…], failed: [{itemId, eventId, error}], skippedActive: [...] }.
         """
         unloaded: list[str] = []
         failed: list[dict[str, str]] = []
+        skipped_active: list[dict[str, Any]] = []
         for u in usages or []:
             item_id = str((u or {}).get("itemId") or "").strip()
             event_id = str((u or {}).get("eventId") or "").strip()
@@ -2865,11 +2873,12 @@ class CarrotClient:
                 status = int((u or {}).get("status") or 0)
             except (TypeError, ValueError):
                 status = 0
+            if status >= 3:
+                skipped_active.append(u)
+                continue
+            if status < 1:
+                continue
             try:
-                if status >= 3:
-                    self.take_out_item(item_id)
-                    # Дать движку перейти в Ready перед unload.
-                    time.sleep(0.35)
                 self.unload_item(item_id)
                 unloaded.append(item_id)
             except Exception as err:  # noqa: BLE001
@@ -2880,7 +2889,11 @@ class CarrotClient:
                         "error": humanize_user_error(err),
                     }
                 )
-        return {"unloaded": unloaded, "failed": failed}
+        return {
+            "unloaded": unloaded,
+            "failed": failed,
+            "skippedActive": skipped_active,
+        }
 
     def delete_events(
         self,
@@ -2889,21 +2902,51 @@ class CarrotClient:
         unload_first: bool = False,
     ) -> dict[str, Any]:
         """
-        Удалить ивенты. При unload_first сначала выгружает их из движка.
+        Удалить ивенты.
 
-        Возвращает { deleted, failed, unloaded, unloadFailed, loadedBefore }.
+        Active (в эфире) никогда не удаляем. При unload_first выгружаем
+        только Ready/Loading, затем удаляем остальные.
+
+        Возвращает { deleted, failed, unloaded, unloadFailed, loadedBefore, blockedActive }.
         """
         ids = [str(i).strip() for i in (event_ids or []) if str(i).strip()]
-        loaded_before: list[dict[str, Any]] = []
-        unload_report: dict[str, Any] = {"unloaded": [], "failed": []}
-        if unload_first and ids:
-            loaded_before = self.find_event_engine_usages(ids)
-            if loaded_before:
-                unload_report = self.unload_engine_usages(loaded_before)
+        loaded_before = self.find_event_engine_usages(ids) if ids else []
+        active_ids = {
+            str(u.get("eventId"))
+            for u in loaded_before
+            if int(u.get("status") or 0) >= 3 and u.get("eventId")
+        }
+        ready_usages = [
+            u
+            for u in loaded_before
+            if 1 <= int(u.get("status") or 0) < 3
+            and str(u.get("eventId") or "") not in active_ids
+        ]
+
+        unload_report: dict[str, Any] = {
+            "unloaded": [],
+            "failed": [],
+            "skippedActive": [],
+        }
+        if unload_first and ready_usages:
+            unload_report = self.unload_engine_usages(ready_usages)
 
         deleted: list[str] = []
         failed: list[dict[str, str]] = []
+        blocked_active: list[str] = []
         for event_id in ids:
+            if event_id in active_ids:
+                blocked_active.append(event_id)
+                failed.append(
+                    {
+                        "id": event_id,
+                        "error": (
+                            "Ивент в эфире (Active). Удалять такие нельзя — "
+                            "сначала снимите его с эфира в Carrot."
+                        ),
+                    }
+                )
+                continue
             try:
                 self.delete_event(event_id)
                 deleted.append(event_id)
@@ -2917,6 +2960,7 @@ class CarrotClient:
             "unloaded": unload_report.get("unloaded") or [],
             "unloadFailed": unload_report.get("failed") or [],
             "loadedBefore": loaded_before,
+            "blockedActive": blocked_active,
         }
 
 # ===== excel_import =====

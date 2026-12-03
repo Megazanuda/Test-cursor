@@ -743,10 +743,15 @@ def api_events_import_excel():
 @app.post("/api/events/delete-preview")
 def api_events_delete_preview():
     """
-    Какие из выбранных ивентов сейчас загружены в движок (Ready / в эфире).
+    Статусы выбранных ивентов в движке.
 
     body: { ids: [eventId, ...] }
-    → { ok, loaded: [{ eventId, eventName, itemId, status, statusLabel, playlistName }] }
+    → {
+        ok,
+        ready: [...],   # Loading/Ready — можно выгрузить и удалить
+        active: [...],  # в эфире — удалять нельзя
+        loaded: [...]   # ready+active (совместимость)
+      }
     """
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") if isinstance(body, dict) else None
@@ -754,7 +759,6 @@ def api_events_delete_preview():
         return jsonify({"ok": False, "error": "Нужен массив ids"}), 400
     client = ensure_client()
     loaded = client.find_event_engine_usages([str(i) for i in ids])
-    # Имена из списка ивентов, если в item пусто.
     name_by_id: dict[str, str] = {}
     try:
         for h in client.list_events() or []:
@@ -765,7 +769,11 @@ def api_events_delete_preview():
     for u in loaded:
         if not u.get("eventName") and u.get("eventId") in name_by_id:
             u["eventName"] = name_by_id[u["eventId"]]
-    return jsonify({"ok": True, "loaded": loaded})
+    ready = [u for u in loaded if 1 <= int(u.get("status") or 0) < 3]
+    active = [u for u in loaded if int(u.get("status") or 0) >= 3]
+    return jsonify(
+        {"ok": True, "ready": ready, "active": active, "loaded": loaded}
+    )
 
 
 @app.post("/api/events/delete")
@@ -774,7 +782,7 @@ def api_events_delete():
     Удалить ивенты.
 
     body: { ids: [...], unloadFirst?: bool }
-    Если unloadFirst — сначала takeOut (для Active) и unload элементов плейлиста.
+    Active (в эфире) не удаляются. unloadFirst выгружает только Ready/Loading.
     """
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") if isinstance(body, dict) else None
@@ -797,6 +805,7 @@ def api_events_delete():
             "failed": result.get("failed") or [],
             "unloaded": result.get("unloaded") or [],
             "unloadFailed": result.get("unloadFailed") or [],
+            "blockedActive": result.get("blockedActive") or [],
         }
     )
 
