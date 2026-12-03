@@ -204,6 +204,21 @@
     </form>
   </dialog>
 
+  <dialog id="unloadDeleteDialog">
+    <form method="dialog" class="confirm-box" id="unloadDeleteForm">
+      <h3>Ивенты загружены в Carrot</h3>
+      <p id="unloadDeleteText">
+        Часть выбранных ивентов в статусе Ready или в эфире.
+        Их нужно выгрузить, иначе Carrot не даст удалить.
+      </p>
+      <ul id="unloadDeleteList" class="unload-delete-list"></ul>
+      <div class="confirm-actions">
+        <button value="cancel" class="btn ghost" type="submit">Отмена</button>
+        <button type="button" class="btn danger" id="unloadDeleteConfirmBtn">Выгрузить и удалить</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="excelImportDialog">
     <form method="dialog" class="excel-import-box" id="excelImportForm">
       <h3>Импорт из Excel</h3>

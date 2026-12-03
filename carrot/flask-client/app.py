@@ -740,22 +740,65 @@ def api_events_import_excel():
     )
 
 
-@app.post("/api/events/delete")
-def api_events_delete():
+@app.post("/api/events/delete-preview")
+def api_events_delete_preview():
+    """
+    Какие из выбранных ивентов сейчас загружены в движок (Ready / в эфире).
+
+    body: { ids: [eventId, ...] }
+    → { ok, loaded: [{ eventId, eventName, itemId, status, statusLabel, playlistName }] }
+    """
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") if isinstance(body, dict) else None
     if not ids:
         return jsonify({"ok": False, "error": "Нужен массив ids"}), 400
     client = ensure_client()
-    deleted: list[str] = []
-    failed: list[dict[str, str]] = []
-    for event_id in ids:
-        try:
-            client.delete_event(event_id)
-            deleted.append(event_id)
-        except Exception as err:  # noqa: BLE001
-            failed.append({"id": event_id, "error": humanize_user_error(err)})
-    return jsonify({"ok": True, "deleted": deleted, "failed": failed})
+    loaded = client.find_event_engine_usages([str(i) for i in ids])
+    # Имена из списка ивентов, если в item пусто.
+    name_by_id: dict[str, str] = {}
+    try:
+        for h in client.list_events() or []:
+            if isinstance(h, dict) and h.get("id"):
+                name_by_id[str(h["id"])] = str(h.get("name") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    for u in loaded:
+        if not u.get("eventName") and u.get("eventId") in name_by_id:
+            u["eventName"] = name_by_id[u["eventId"]]
+    return jsonify({"ok": True, "loaded": loaded})
+
+
+@app.post("/api/events/delete")
+def api_events_delete():
+    """
+    Удалить ивенты.
+
+    body: { ids: [...], unloadFirst?: bool }
+    Если unloadFirst — сначала takeOut (для Active) и unload элементов плейлиста.
+    """
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not ids:
+        return jsonify({"ok": False, "error": "Нужен массив ids"}), 400
+    unload_first = False
+    if isinstance(body, dict):
+        raw = body.get("unloadFirst")
+        if raw is None:
+            raw = body.get("unload_first")
+        unload_first = str(raw).strip().lower() in ("1", "true", "yes", "y", "on")
+    client = ensure_client()
+    result = client.delete_events(
+        [str(i) for i in ids], unload_first=unload_first
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "deleted": result.get("deleted") or [],
+            "failed": result.get("failed") or [],
+            "unloaded": result.get("unloaded") or [],
+            "unloadFailed": result.get("unloadFailed") or [],
+        }
+    )
 
 
 @app.patch("/api/events/<event_id>/variables")

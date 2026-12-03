@@ -2733,6 +2733,192 @@ class CarrotClient:
 
     unloadItem = unload_item
 
+    # Unloaded=0, Loading=1, Ready=2, Active=3
+    ITEM_STATUS_LABELS = {
+        0: "Unloaded",
+        1: "Загрузка",
+        2: "Ready",
+        3: "В эфире",
+    }
+
+    @staticmethod
+    def _item_status_int(item: Optional[dict[str, Any]]) -> int:
+        if not isinstance(item, dict):
+            return 0
+        raw = item.get("statusInt")
+        if raw is None:
+            raw = item.get("StatusInt")
+        if raw is None:
+            raw = item.get("status")
+        if raw is None:
+            raw = item.get("Status")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+
+    def find_event_engine_usages(
+        self, event_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """
+        Элементы плейлистов, где выбранные ивенты сейчас загружены в движок.
+
+        Статусы Loading(1) / Ready(2) / Active(3). Unloaded(0) пропускаем.
+        """
+        wanted = {str(i).strip() for i in (event_ids or []) if str(i).strip()}
+        if not wanted:
+            return []
+
+        try:
+            playlists = self.list_playlists() or []
+        except Exception:
+            playlists = []
+        if isinstance(playlists, dict):
+            playlists = (
+                playlists.get("data")
+                or playlists.get("playlists")
+                or playlists.get("items")
+                or []
+            )
+
+        usages: list[dict[str, Any]] = []
+        seen_items: set[str] = set()
+
+        for plh in playlists if isinstance(playlists, list) else []:
+            if not isinstance(plh, dict):
+                continue
+            pl_id = str(plh.get("id") or plh.get("Id") or "").strip()
+            if not pl_id:
+                continue
+            pl_name = str(plh.get("name") or plh.get("Name") or "").strip()
+            try:
+                pl = self.get_playlist(pl_id) or {}
+            except Exception:
+                continue
+            if isinstance(pl, dict) and (pl.get("name") or pl.get("Name")):
+                pl_name = str(pl.get("name") or pl.get("Name") or pl_name)
+            stories = []
+            if isinstance(pl, dict):
+                stories = pl.get("stories") or pl.get("scenarios") or []
+            for st in stories if isinstance(stories, list) else []:
+                if not isinstance(st, dict):
+                    continue
+                items = st.get("items")
+                if not items:
+                    sid = st.get("id") or st.get("Id")
+                    if sid:
+                        try:
+                            full = self.get_story(str(sid)) or {}
+                            items = full.get("items") if isinstance(full, dict) else []
+                        except Exception:
+                            items = []
+                for item in items if isinstance(items, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    eid = str(item.get("eventId") or item.get("EventId") or "").strip()
+                    if eid not in wanted:
+                        continue
+                    status = self._item_status_int(item)
+                    if status < 1:
+                        continue
+                    item_id = str(item.get("id") or item.get("Id") or "").strip()
+                    if not item_id or item_id in seen_items:
+                        continue
+                    seen_items.add(item_id)
+                    usages.append(
+                        {
+                            "eventId": eid,
+                            "eventName": str(
+                                item.get("eventName")
+                                or item.get("EventName")
+                                or item.get("name")
+                                or ""
+                            ).strip(),
+                            "itemId": item_id,
+                            "playlistId": pl_id,
+                            "playlistName": pl_name,
+                            "status": status,
+                            "statusLabel": self.ITEM_STATUS_LABELS.get(
+                                status, str(status)
+                            ),
+                        }
+                    )
+        return usages
+
+    def unload_engine_usages(
+        self, usages: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """
+        Снять с эфира (если Active) и выгрузить элементы (Ready/Loading/Active).
+
+        Возвращает { unloaded: [itemId…], failed: [{itemId, eventId, error}] }.
+        """
+        unloaded: list[str] = []
+        failed: list[dict[str, str]] = []
+        for u in usages or []:
+            item_id = str((u or {}).get("itemId") or "").strip()
+            event_id = str((u or {}).get("eventId") or "").strip()
+            if not item_id:
+                continue
+            status = 0
+            try:
+                status = int((u or {}).get("status") or 0)
+            except (TypeError, ValueError):
+                status = 0
+            try:
+                if status >= 3:
+                    self.take_out_item(item_id)
+                    # Дать движку перейти в Ready перед unload.
+                    time.sleep(0.35)
+                self.unload_item(item_id)
+                unloaded.append(item_id)
+            except Exception as err:  # noqa: BLE001
+                failed.append(
+                    {
+                        "itemId": item_id,
+                        "eventId": event_id,
+                        "error": humanize_user_error(err),
+                    }
+                )
+        return {"unloaded": unloaded, "failed": failed}
+
+    def delete_events(
+        self,
+        event_ids: list[str],
+        *,
+        unload_first: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Удалить ивенты. При unload_first сначала выгружает их из движка.
+
+        Возвращает { deleted, failed, unloaded, unloadFailed, loadedBefore }.
+        """
+        ids = [str(i).strip() for i in (event_ids or []) if str(i).strip()]
+        loaded_before: list[dict[str, Any]] = []
+        unload_report: dict[str, Any] = {"unloaded": [], "failed": []}
+        if unload_first and ids:
+            loaded_before = self.find_event_engine_usages(ids)
+            if loaded_before:
+                unload_report = self.unload_engine_usages(loaded_before)
+
+        deleted: list[str] = []
+        failed: list[dict[str, str]] = []
+        for event_id in ids:
+            try:
+                self.delete_event(event_id)
+                deleted.append(event_id)
+            except Exception as err:  # noqa: BLE001
+                failed.append(
+                    {"id": event_id, "error": humanize_user_error(err)}
+                )
+        return {
+            "deleted": deleted,
+            "failed": failed,
+            "unloaded": unload_report.get("unloaded") or [],
+            "unloadFailed": unload_report.get("failed") or [],
+            "loadedBefore": loaded_before,
+        }
+
 # ===== excel_import =====
 HEADER_NAME_ALIASES = {
     "name",

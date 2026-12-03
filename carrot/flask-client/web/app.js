@@ -184,7 +184,11 @@ const el = {
   feedbackDetail: document.getElementById('feedbackDetail'),
   feedbackOkBtn: document.getElementById('feedbackOkBtn'),
   confirmDialog: document.getElementById('confirmDialog'),
-  confirmText: document.getElementById('confirmText')
+  confirmText: document.getElementById('confirmText'),
+  unloadDeleteDialog: document.getElementById('unloadDeleteDialog'),
+  unloadDeleteText: document.getElementById('unloadDeleteText'),
+  unloadDeleteList: document.getElementById('unloadDeleteList'),
+  unloadDeleteConfirmBtn: document.getElementById('unloadDeleteConfirmBtn')
 };
 
 let toastTimer = null;
@@ -1684,75 +1688,188 @@ async function connect(creds) {
   }
 }
 
+function eventLabelById(id) {
+  const row = state.rows.find(function (r) { return String(r.id) === String(id); });
+  return (row && row.name) ? row.name : 'ивент';
+}
+
+function applyDeletedEvents(deleted) {
+  if (!deleted || !deleted.length) return;
+  const drop = Object.create(null);
+  deleted.forEach(function (id) {
+    drop[id] = true;
+    delete state.eventDetails[id];
+  });
+  state.rows = state.rows.filter(function (r) { return !drop[r.id]; });
+  if (state.allEventsCache) {
+    state.allEventsCache = state.allEventsCache.filter(function (r) {
+      return !drop[r.id];
+    });
+  }
+  clearSelection();
+  if (state.view === 'all') applyEventRows(state.rows, 'Все ивенты');
+  else if (state.view === 'playlist') {
+    applyEventRows(
+      state.rows,
+      state.playlistName,
+      'плейлист: ' + state.playlistName + ' · ' + state.rows.length + ' ивентов'
+    );
+  } else renderTable();
+}
+
+function showDeleteResult(data) {
+  const deleted = (data && data.deleted) ? data.deleted : [];
+  const failed = (data && data.failed) ? data.failed : [];
+  const unloadFailed = (data && data.unloadFailed) ? data.unloadFailed : [];
+  if (failed.length || unloadFailed.length) {
+    const lines = failed.map(function (f) {
+      const h = humanizeError(f.error || 'Не удалось удалить');
+      return '«' + eventLabelById(f.id) + '»: ' + h.message;
+    });
+    unloadFailed.forEach(function (f) {
+      lines.push(
+        'Выгрузка «' + eventLabelById(f.eventId) + '»: ' +
+        (f.error || 'не удалось')
+      );
+    });
+    const unique = [];
+    lines.forEach(function (line) {
+      if (unique.indexOf(line) === -1) unique.push(line);
+    });
+    showWarning(
+      deleted.length ? 'Удаление завершено с замечаниями' : 'Некоторые ивенты не удалены',
+      'Удалено: ' + deleted.length +
+        (failed.length ? (', не удалено: ' + failed.length) : '') + '.',
+      unique.join('\n')
+    );
+  } else {
+    toast('Удалено: ' + deleted.length, 'ok');
+  }
+  applyDeletedEvents(deleted);
+}
+
+function askUnloadAndDelete(ids, loaded) {
+  return new Promise(function (resolve) {
+    if (!el.unloadDeleteDialog || typeof el.unloadDeleteDialog.showModal !== 'function') {
+      resolve(false);
+      return;
+    }
+    const byEvent = Object.create(null);
+    (loaded || []).forEach(function (u) {
+      const eid = String(u.eventId || '');
+      if (!eid) return;
+      if (!byEvent[eid]) {
+        byEvent[eid] = {
+          name: u.eventName || eventLabelById(eid),
+          statuses: []
+        };
+      }
+      const label = u.statusLabel || String(u.status || '');
+      if (label && byEvent[eid].statuses.indexOf(label) === -1) {
+        byEvent[eid].statuses.push(label);
+      }
+    });
+    const names = Object.keys(byEvent);
+    if (el.unloadDeleteText) {
+      el.unloadDeleteText.textContent =
+        (names.length === 1
+          ? 'Один выбранный ивент загружен в Carrot (Ready или в эфире).'
+          : ('Загружено в Carrot: ' + names.length + ' из ' + ids.length + ' выбранных.')) +
+        ' Их нужно выгрузить, иначе удалить не получится.';
+    }
+    if (el.unloadDeleteList) {
+      el.unloadDeleteList.innerHTML = '';
+      names.forEach(function (eid) {
+        const li = document.createElement('li');
+        const info = byEvent[eid];
+        li.textContent = '«' + info.name + '» — ' + (info.statuses.join(', ') || 'Ready');
+        el.unloadDeleteList.appendChild(li);
+      });
+    }
+
+    function cleanup(result) {
+      if (el.unloadDeleteConfirmBtn) {
+        el.unloadDeleteConfirmBtn.onclick = null;
+      }
+      el.unloadDeleteDialog.removeEventListener('close', onClose);
+      resolve(result);
+    }
+    function onClose() {
+      cleanup(el.unloadDeleteDialog.returnValue === 'unload');
+    }
+    if (el.unloadDeleteConfirmBtn) {
+      el.unloadDeleteConfirmBtn.onclick = function () {
+        el.unloadDeleteDialog.returnValue = 'unload';
+        el.unloadDeleteDialog.close('unload');
+      };
+    }
+    el.unloadDeleteDialog.addEventListener('close', onClose);
+    el.unloadDeleteDialog.showModal();
+  });
+}
+
 async function deleteSelected() {
   const ids = state.selectedIds.slice();
   if (!ids.length) return;
-  if (ids.length === 1) {
-    const row = state.rows.find(function (r) { return r.id === ids[0]; });
-    el.confirmText.textContent =
-      '«' + ((row && row.name) || ids[0]) + '» будет удалено на сервере. Это необратимо.';
-  } else {
-    el.confirmText.textContent = 'Будет удалено ивентов: ' + ids.length + '. Это необратимо.';
-  }
-  el.confirmDialog.showModal();
-  const result = await new Promise(function (resolve) {
-    el.confirmDialog.addEventListener('close', function onClose() {
-      el.confirmDialog.removeEventListener('close', onClose);
-      resolve(el.confirmDialog.returnValue);
-    });
-  });
-  if (result !== 'ok') return;
 
   el.deleteBtn.disabled = true;
+  var loaded = [];
+  try {
+    const preview = await withLoading(
+      'Проверка статусов…',
+      function () { return api('POST', '/api/events/delete-preview', { ids: ids }); },
+      'Ищу загруженные в Carrot ивенты'
+    );
+    loaded = (preview && preview.loaded) ? preview.loaded : [];
+  } catch (err) {
+    // Если проверка не удалась — обычное подтверждение, без блокировки удаления.
+    loaded = [];
+  }
+
+  var unloadFirst = false;
+  if (loaded.length) {
+    const okUnload = await askUnloadAndDelete(ids, loaded);
+    if (!okUnload) {
+      el.deleteBtn.disabled = false;
+      updateSelectionUi();
+      return;
+    }
+    unloadFirst = true;
+  } else {
+    if (ids.length === 1) {
+      el.confirmText.textContent =
+        '«' + eventLabelById(ids[0]) + '» будет удалено на сервере. Это необратимо.';
+    } else {
+      el.confirmText.textContent = 'Будет удалено ивентов: ' + ids.length + '. Это необратимо.';
+    }
+    el.confirmDialog.showModal();
+    const result = await new Promise(function (resolve) {
+      el.confirmDialog.addEventListener('close', function onClose() {
+        el.confirmDialog.removeEventListener('close', onClose);
+        resolve(el.confirmDialog.returnValue);
+      });
+    });
+    if (result !== 'ok') {
+      el.deleteBtn.disabled = false;
+      updateSelectionUi();
+      return;
+    }
+  }
+
   try {
     const data = await withLoading(
-      'Удаление ивентов…',
-      function () { return api('POST', '/api/events/delete', { ids: ids }); },
-      'Удаляется: ' + ids.length
-    );
-    const deleted = (data && data.deleted) ? data.deleted : [];
-    const failed = (data && data.failed) ? data.failed : [];
-    if (failed.length) {
-      const lines = failed.map(function (f) {
-        const row = state.rows.find(function (r) { return String(r.id) === String(f.id); });
-        const label = (row && row.name) ? row.name : 'ивент';
-        const h = humanizeError(f.error || 'Не удалось удалить');
-        return '«' + label + '»: ' + h.message;
-      });
-      const unique = [];
-      lines.forEach(function (line) {
-        if (unique.indexOf(line) === -1) unique.push(line);
-      });
-      showWarning(
-        'Некоторые ивенты не удалены',
-        'Удалено: ' + deleted.length + ', не удалено: ' + failed.length + '.',
-        unique.join('\n')
-      );
-    } else {
-      toast('Удалено: ' + deleted.length, 'ok');
-    }
-    if (deleted.length) {
-      const drop = Object.create(null);
-      deleted.forEach(function (id) {
-        drop[id] = true;
-        delete state.eventDetails[id];
-      });
-      state.rows = state.rows.filter(function (r) { return !drop[r.id]; });
-      if (state.allEventsCache) {
-        state.allEventsCache = state.allEventsCache.filter(function (r) {
-          return !drop[r.id];
+      unloadFirst ? 'Выгрузка и удаление…' : 'Удаление ивентов…',
+      function () {
+        return api('POST', '/api/events/delete', {
+          ids: ids,
+          unloadFirst: unloadFirst
         });
-      }
-    }
-    clearSelection();
-    if (state.view === 'all') applyEventRows(state.rows, 'Все ивенты');
-    else if (state.view === 'playlist') {
-      applyEventRows(
-        state.rows,
-        state.playlistName,
-        'плейлист: ' + state.playlistName + ' · ' + state.rows.length + ' ивентов'
-      );
-    } else renderTable();
+      },
+      unloadFirst
+        ? ('Выгружаю Ready / эфир, затем удаляю: ' + ids.length)
+        : ('Удаляется: ' + ids.length)
+    );
+    showDeleteResult(data);
   } catch (err) {
     showError('Не удалось удалить ивенты', err);
     updateSelectionUi();
