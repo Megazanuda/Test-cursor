@@ -206,15 +206,13 @@
 
   <dialog id="unloadDeleteDialog">
     <form method="dialog" class="confirm-box" id="unloadDeleteForm">
-      <h3 id="unloadDeleteTitle">Ивенты в Ready</h3>
-      <p id="unloadDeleteText">
-        Часть выбранных ивентов в статусе Ready.
-        Их можно выгрузить и затем удалить. Ивенты в эфире (Active) удалять нельзя.
-      </p>
+      <h3 id="unloadDeleteTitle">Ивент в Ready</h3>
+      <p id="unloadDeleteText"></p>
       <ul id="unloadDeleteList" class="unload-delete-list"></ul>
       <div class="confirm-actions">
-        <button value="cancel" class="btn ghost" type="submit">Отмена</button>
-        <button type="button" class="btn danger" id="unloadDeleteConfirmBtn">Выгрузить Ready и удалить</button>
+        <button type="button" class="btn ghost" id="unloadDeleteAbortBtn">Отменить всё</button>
+        <button type="button" class="btn ghost" id="unloadDeleteSkipBtn">Пропустить</button>
+        <button type="button" class="btn danger" id="unloadDeleteConfirmBtn">Выгрузить и удалить</button>
       </div>
     </form>
   </dialog>

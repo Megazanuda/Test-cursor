@@ -746,33 +746,29 @@ def api_events_delete_preview():
     Статусы выбранных ивентов в движке.
 
     body: { ids: [eventId, ...] }
-    → {
-        ok,
-        ready: [...],   # Loading/Ready — можно выгрузить и удалить
-        active: [...],  # в эфире — удалять нельзя
-        loaded: [...]   # ready+active (совместимость)
-      }
+    → readyEvents / activeEvents (имя, externalId, playlists, itemIds)
+      + ready/active/loaded usages для совместимости.
     """
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") if isinstance(body, dict) else None
     if not ids:
         return jsonify({"ok": False, "error": "Нужен массив ids"}), 400
     client = ensure_client()
-    loaded = client.find_event_engine_usages([str(i) for i in ids])
-    name_by_id: dict[str, str] = {}
-    try:
-        for h in client.list_events() or []:
-            if isinstance(h, dict) and h.get("id"):
-                name_by_id[str(h["id"])] = str(h.get("name") or "")
-    except Exception:  # noqa: BLE001
-        pass
-    for u in loaded:
-        if not u.get("eventName") and u.get("eventId") in name_by_id:
-            u["eventName"] = name_by_id[u["eventId"]]
+    summary = client.summarize_loaded_events([str(i) for i in ids])
+    ready_events = summary.get("readyEvents") or []
+    active_events = summary.get("activeEvents") or []
+    loaded = summary.get("loaded") or []
     ready = [u for u in loaded if 1 <= int(u.get("status") or 0) < 3]
     active = [u for u in loaded if int(u.get("status") or 0) >= 3]
     return jsonify(
-        {"ok": True, "ready": ready, "active": active, "loaded": loaded}
+        {
+            "ok": True,
+            "readyEvents": ready_events,
+            "activeEvents": active_events,
+            "ready": ready,
+            "active": active,
+            "loaded": loaded,
+        }
     )
 
 
@@ -781,22 +777,45 @@ def api_events_delete():
     """
     Удалить ивенты.
 
-    body: { ids: [...], unloadFirst?: bool }
-    Active (в эфире) не удаляются. unloadFirst выгружает только Ready/Loading.
+    body: {
+      ids, unloadFirst?,
+      unloadItemIds?: [...],   # из preview, без повторного скана
+      activeEventIds?: [...],
+      loadedUsages?: [...]
+    }
+    Active не удаляются. unloadFirst выгружает только Ready/Loading.
     """
     body = request.get_json(silent=True) or {}
     ids = body.get("ids") if isinstance(body, dict) else None
     if not ids:
         return jsonify({"ok": False, "error": "Нужен массив ids"}), 400
     unload_first = False
+    unload_item_ids = None
+    active_event_ids = None
+    loaded_usages = None
     if isinstance(body, dict):
         raw = body.get("unloadFirst")
         if raw is None:
             raw = body.get("unload_first")
         unload_first = str(raw).strip().lower() in ("1", "true", "yes", "y", "on")
+        unload_item_ids = body.get("unloadItemIds") or body.get("unload_item_ids")
+        active_event_ids = body.get("activeEventIds") or body.get("active_event_ids")
+        loaded_usages = body.get("loadedUsages") or body.get("loaded_usages")
     client = ensure_client()
     result = client.delete_events(
-        [str(i) for i in ids], unload_first=unload_first
+        [str(i) for i in ids],
+        unload_first=unload_first,
+        loaded_usages=loaded_usages if isinstance(loaded_usages, list) else None,
+        unload_item_ids=(
+            [str(x) for x in unload_item_ids]
+            if isinstance(unload_item_ids, list)
+            else None
+        ),
+        active_event_ids=(
+            [str(x) for x in active_event_ids]
+            if isinstance(active_event_ids, list)
+            else None
+        ),
     )
     return jsonify(
         {

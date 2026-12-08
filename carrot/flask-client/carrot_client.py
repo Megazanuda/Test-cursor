@@ -1405,35 +1405,19 @@ class CarrotClient:
         REST часто отдаёт 405 — перебор путей, затем WS RemoveEventFromDB (24710).
         """
         enc = quote(str(event_id), safe="")
+        # Короткий список: REST часто 405, полный перебор сильно тормозит.
         rest_attempts = [
             {"method": "POST", "path": f"/events/{enc}/removeFromDB", "body": {}},
-            {"method": "POST", "path": f"/events/{enc}/RemoveFromDB", "body": {}},
             {
                 "method": "POST",
                 "path": "/events/removeFromDB",
                 "body": {"eventId": event_id},
             },
-            {
-                "method": "POST",
-                "path": "/events/removeFromDB",
-                "body": {"id": event_id},
-            },
-            {
-                "method": "POST",
-                "path": "/events/RemoveEventFromDB",
-                "body": {"eventId": event_id},
-            },
-            {
-                "method": "POST",
-                "path": "/events/RemoveEventFromDB",
-                "body": {"EventId": event_id},
-            },
-            {"method": "POST", "path": f"/events/{enc}/delete", "body": {}},
-            {"method": "DELETE", "path": f"/events/{enc}/fromDB", "body": None},
             {"method": "DELETE", "path": f"/events/{enc}", "body": None},
         ]
 
         last_err: Optional[BaseException] = None
+        miss_count = 0
         for a in rest_attempts:
             r = self._try_once(a["method"], a["path"], a["body"])
             if r["ok"]:
@@ -1466,6 +1450,11 @@ class CarrotClient:
                         err if isinstance(err, Exception) else CarrotError("Не удалось удалить ивент")
                     ),
                 )
+            if r.get("httpStatus") in (404, 405):
+                miss_count += 1
+                # Два «нет такого метода» подряд — сразу на WS, без лишних REST.
+                if miss_count >= 2:
+                    break
 
         try:
             ws_result = self.delete_event_via_websocket(event_id)
@@ -2770,6 +2759,7 @@ class CarrotClient:
         Элементы плейлистов, где выбранные ивенты сейчас загружены в движок.
 
         Статусы Loading(1) / Ready(2) / Active(3). Unloaded(0) пропускаем.
+        Плейлисты читаются параллельно (небольшой пул), без смены логики поиска.
         """
         wanted = {str(i).strip() for i in (event_ids or []) if str(i).strip()}
         if not wanted:
@@ -2787,9 +2777,7 @@ class CarrotClient:
                 or []
             )
 
-        usages: list[dict[str, Any]] = []
-        seen_items: set[str] = set()
-
+        pl_headers: list[tuple[str, str]] = []
         for plh in playlists if isinstance(playlists, list) else []:
             if not isinstance(plh, dict):
                 continue
@@ -2797,10 +2785,15 @@ class CarrotClient:
             if not pl_id:
                 continue
             pl_name = str(plh.get("name") or plh.get("Name") or "").strip()
+            pl_headers.append((pl_id, pl_name))
+
+        def _scan_playlist(header: tuple[str, str]) -> list[dict[str, Any]]:
+            pl_id, pl_name = header
+            found: list[dict[str, Any]] = []
             try:
                 pl = self.get_playlist(pl_id) or {}
             except Exception:
-                continue
+                return found
             if isinstance(pl, dict) and (pl.get("name") or pl.get("Name")):
                 pl_name = str(pl.get("name") or pl.get("Name") or pl_name)
             stories = []
@@ -2828,10 +2821,9 @@ class CarrotClient:
                     if status < 1:
                         continue
                     item_id = str(item.get("id") or item.get("Id") or "").strip()
-                    if not item_id or item_id in seen_items:
+                    if not item_id:
                         continue
-                    seen_items.add(item_id)
-                    usages.append(
+                    found.append(
                         {
                             "eventId": eid,
                             "eventName": str(
@@ -2849,7 +2841,92 @@ class CarrotClient:
                             ),
                         }
                     )
+            return found
+
+        usages: list[dict[str, Any]] = []
+        seen_items: set[str] = set()
+        if pl_headers:
+            workers = min(8, len(pl_headers))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for chunk in pool.map(_scan_playlist, pl_headers):
+                    for u in chunk:
+                        item_id = u.get("itemId") or ""
+                        if item_id in seen_items:
+                            continue
+                        seen_items.add(str(item_id))
+                        usages.append(u)
         return usages
+
+    def summarize_loaded_events(
+        self, event_ids: list[str], usages: Optional[list[dict[str, Any]]] = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Сводка по ивентам: имя, externalId, плейлисты, itemIds, статус."""
+        ids = [str(i).strip() for i in (event_ids or []) if str(i).strip()]
+        loaded = usages if usages is not None else self.find_event_engine_usages(ids)
+        meta: dict[str, dict[str, str]] = {}
+        try:
+            for h in self.list_events() or []:
+                if not isinstance(h, dict) or not h.get("id"):
+                    continue
+                eid = str(h["id"])
+                meta[eid] = {
+                    "name": str(h.get("name") or ""),
+                    "externalId": str(
+                        h.get("externalId") or h.get("ExternalId") or ""
+                    ),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+
+        by_id: dict[str, dict[str, Any]] = {}
+        for u in loaded:
+            eid = str(u.get("eventId") or "").strip()
+            if not eid:
+                continue
+            row = by_id.get(eid)
+            if row is None:
+                m = meta.get(eid) or {}
+                row = {
+                    "eventId": eid,
+                    "eventName": u.get("eventName") or m.get("name") or "",
+                    "externalId": m.get("externalId") or "",
+                    "playlists": [],
+                    "itemIds": [],
+                    "usages": [],
+                    "status": int(u.get("status") or 0),
+                    "statusLabel": u.get("statusLabel") or "",
+                }
+                by_id[eid] = row
+            if not row.get("eventName") and u.get("eventName"):
+                row["eventName"] = u["eventName"]
+            st = int(u.get("status") or 0)
+            # Active важнее Ready, если ивент где-то в эфире.
+            if st > int(row.get("status") or 0):
+                row["status"] = st
+                row["statusLabel"] = u.get("statusLabel") or row.get("statusLabel")
+            pl = str(u.get("playlistName") or u.get("playlistId") or "").strip()
+            if pl and pl not in row["playlists"]:
+                row["playlists"].append(pl)
+            iid = str(u.get("itemId") or "").strip()
+            if iid and iid not in row["itemIds"]:
+                row["itemIds"].append(iid)
+            row["usages"].append(u)
+
+        ready_events: list[dict[str, Any]] = []
+        active_events: list[dict[str, Any]] = []
+        for eid in ids:
+            row = by_id.get(eid)
+            if not row:
+                continue
+            if int(row.get("status") or 0) >= 3:
+                active_events.append(row)
+            elif int(row.get("status") or 0) >= 1:
+                ready_events.append(row)
+        return {
+            "readyEvents": ready_events,
+            "activeEvents": active_events,
+            "loaded": loaded,
+        }
 
     def unload_engine_usages(
         self, usages: list[dict[str, Any]]
@@ -2900,6 +2977,9 @@ class CarrotClient:
         event_ids: list[str],
         *,
         unload_first: bool = False,
+        loaded_usages: Optional[list[dict[str, Any]]] = None,
+        unload_item_ids: Optional[list[str]] = None,
+        active_event_ids: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """
         Удалить ивенты.
@@ -2907,21 +2987,45 @@ class CarrotClient:
         Active (в эфире) никогда не удаляем. При unload_first выгружаем
         только Ready/Loading, затем удаляем остальные.
 
+        loaded_usages / unload_item_ids / active_event_ids — из delete-preview,
+        чтобы не сканировать плейлисты повторно.
+
         Возвращает { deleted, failed, unloaded, unloadFailed, loadedBefore, blockedActive }.
         """
         ids = [str(i).strip() for i in (event_ids or []) if str(i).strip()]
-        loaded_before = self.find_event_engine_usages(ids) if ids else []
+        if loaded_usages is not None:
+            loaded_before = list(loaded_usages)
+        elif unload_item_ids and unload_first:
+            loaded_before = []
+        else:
+            loaded_before = []
         active_ids = {
-            str(u.get("eventId"))
-            for u in loaded_before
-            if int(u.get("status") or 0) >= 3 and u.get("eventId")
+            str(x).strip()
+            for x in (active_event_ids or [])
+            if str(x).strip()
         }
-        ready_usages = [
-            u
-            for u in loaded_before
-            if 1 <= int(u.get("status") or 0) < 3
-            and str(u.get("eventId") or "") not in active_ids
-        ]
+        for u in loaded_before:
+            if int(u.get("status") or 0) >= 3 and u.get("eventId"):
+                active_ids.add(str(u.get("eventId")))
+        if unload_item_ids:
+            wanted_items = {str(i).strip() for i in unload_item_ids if str(i).strip()}
+            ready_usages = [
+                u
+                for u in loaded_before
+                if str(u.get("itemId") or "") in wanted_items
+                and 1 <= int(u.get("status") or 0) < 3
+            ]
+            if not ready_usages and wanted_items:
+                ready_usages = [
+                    {"itemId": i, "eventId": "", "status": 2} for i in wanted_items
+                ]
+        else:
+            ready_usages = [
+                u
+                for u in loaded_before
+                if 1 <= int(u.get("status") or 0) < 3
+                and str(u.get("eventId") or "") not in active_ids
+            ]
 
         unload_report: dict[str, Any] = {
             "unloaded": [],

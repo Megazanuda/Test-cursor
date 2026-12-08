@@ -189,7 +189,9 @@ const el = {
   unloadDeleteTitle: document.getElementById('unloadDeleteTitle'),
   unloadDeleteText: document.getElementById('unloadDeleteText'),
   unloadDeleteList: document.getElementById('unloadDeleteList'),
-  unloadDeleteConfirmBtn: document.getElementById('unloadDeleteConfirmBtn')
+  unloadDeleteConfirmBtn: document.getElementById('unloadDeleteConfirmBtn'),
+  unloadDeleteSkipBtn: document.getElementById('unloadDeleteSkipBtn'),
+  unloadDeleteAbortBtn: document.getElementById('unloadDeleteAbortBtn')
 };
 
 let toastTimer = null;
@@ -1749,117 +1751,151 @@ function showDeleteResult(data) {
   applyDeletedEvents(deleted);
 }
 
-function groupUsagesByEvent(usages) {
-  const byEvent = Object.create(null);
-  (usages || []).forEach(function (u) {
-    const eid = String(u.eventId || '');
-    if (!eid) return;
-    if (!byEvent[eid]) {
-      byEvent[eid] = {
-        name: u.eventName || eventLabelById(eid),
-        statuses: []
-      };
-    }
-    const label = u.statusLabel || String(u.status || '');
-    if (label && byEvent[eid].statuses.indexOf(label) === -1) {
-      byEvent[eid].statuses.push(label);
-    }
-  });
-  return byEvent;
+function eventExternalIdById(id) {
+  const row = state.rows.find(function (r) { return String(r.id) === String(id); });
+  return (row && row.externalId) ? String(row.externalId) : '';
 }
 
-/** Диалог: Ready можно выгрузить; Active только сообщение «нельзя». */
-function askDeleteWithStatuses(ids, ready, active) {
+function fillEventDecisionList(ev) {
+  if (!el.unloadDeleteList) return;
+  el.unloadDeleteList.innerHTML = '';
+  function add(label, value) {
+    const li = document.createElement('li');
+    li.textContent = label + ': ' + (value || '—');
+    el.unloadDeleteList.appendChild(li);
+  }
+  add('Имя', ev.eventName || eventLabelById(ev.eventId));
+  add('External id', ev.externalId || eventExternalIdById(ev.eventId) || '—');
+  const playlists = (ev.playlists && ev.playlists.length)
+    ? ev.playlists.join(', ')
+    : 'не найдены';
+  add('Плейлисты', playlists);
+  if (ev.statusLabel) add('Статус', ev.statusLabel);
+}
+
+/** Один диалог по ивенту: unload | skip | abort */
+function askOneEventDecision(ev, opts) {
+  opts = opts || {};
   return new Promise(function (resolve) {
     if (!el.unloadDeleteDialog || typeof el.unloadDeleteDialog.showModal !== 'function') {
-      resolve({ proceed: false, unloadFirst: false, ids: ids });
+      resolve('abort');
       return;
     }
-    const readyMap = groupUsagesByEvent(ready);
-    const activeMap = groupUsagesByEvent(active);
-    const activeIds = Object.keys(activeMap);
-    const readyIds = Object.keys(readyMap).filter(function (id) {
-      return activeIds.indexOf(id) === -1;
-    });
-    const deletableIds = ids.filter(function (id) {
-      return activeIds.indexOf(String(id)) === -1;
-    });
-    const onlyActive = deletableIds.length === 0;
-
-    if (el.unloadDeleteList) {
-      el.unloadDeleteList.innerHTML = '';
-      activeIds.forEach(function (eid) {
-        const li = document.createElement('li');
-        li.textContent = '«' + activeMap[eid].name + '» — в эфире (Active), удалить нельзя';
-        el.unloadDeleteList.appendChild(li);
-      });
-      readyIds.forEach(function (eid) {
-        const li = document.createElement('li');
-        li.textContent = '«' + readyMap[eid].name + '» — ' +
-          (readyMap[eid].statuses.join(', ') || 'Ready') +
-          ', можно выгрузить и удалить';
-        el.unloadDeleteList.appendChild(li);
-      });
-    }
-
+    const mode = opts.mode || 'ready';
     if (el.unloadDeleteTitle) {
-      el.unloadDeleteTitle.textContent = onlyActive
-        ? 'Ивенты в эфире'
-        : (activeIds.length ? 'Часть ивентов в эфире' : 'Ивенты в Ready');
+      el.unloadDeleteTitle.textContent = mode === 'active'
+        ? 'Ивент в эфире (Active)'
+        : 'Ивент в Ready';
     }
     if (el.unloadDeleteText) {
-      if (onlyActive) {
-        el.unloadDeleteText.textContent =
-          'Выбранные ивенты сейчас в эфире (Active). Удалять такие нельзя — ' +
-          'сначала снимите их с эфира в Carrot.';
-      } else if (activeIds.length) {
-        el.unloadDeleteText.textContent =
-          'Ивенты в эфире будут пропущены. Остальные в Ready можно выгрузить и удалить.';
-      } else {
-        el.unloadDeleteText.textContent =
-          (readyIds.length === 1
-            ? 'Один выбранный ивент в статусе Ready.'
-            : ('В Ready: ' + readyIds.length + ' из ' + ids.length + ' выбранных.')) +
-          ' Их нужно выгрузить, иначе удалить не получится.';
-      }
+      el.unloadDeleteText.textContent = mode === 'active'
+        ? 'Этот ивент сейчас в эфире. Удалять Active нельзя — сначала снимите его с эфира в Carrot.'
+        : 'Ивент загружен в Carrot (Ready). Выгрузите его, чтобы удалить, или пропустите.';
     }
+    fillEventDecisionList(ev);
 
     if (el.unloadDeleteConfirmBtn) {
-      if (onlyActive) {
-        el.unloadDeleteConfirmBtn.hidden = true;
-      } else {
-        el.unloadDeleteConfirmBtn.hidden = false;
-        el.unloadDeleteConfirmBtn.textContent = activeIds.length
-          ? ('Выгрузить Ready и удалить (' + deletableIds.length + ')')
-          : 'Выгрузить Ready и удалить';
-      }
+      el.unloadDeleteConfirmBtn.hidden = mode === 'active';
+      el.unloadDeleteConfirmBtn.textContent = 'Выгрузить и удалить';
+    }
+    if (el.unloadDeleteSkipBtn) {
+      el.unloadDeleteSkipBtn.hidden = false;
+      el.unloadDeleteSkipBtn.textContent = mode === 'active' ? 'Понятно, пропустить' : 'Пропустить';
+    }
+    if (el.unloadDeleteAbortBtn) {
+      el.unloadDeleteAbortBtn.hidden = false;
     }
 
-    function cleanup(result) {
-      if (el.unloadDeleteConfirmBtn) {
-        el.unloadDeleteConfirmBtn.onclick = null;
-        el.unloadDeleteConfirmBtn.hidden = false;
-      }
+    var settled = false;
+    function finish(choice) {
+      if (settled) return;
+      settled = true;
+      if (el.unloadDeleteConfirmBtn) el.unloadDeleteConfirmBtn.onclick = null;
+      if (el.unloadDeleteSkipBtn) el.unloadDeleteSkipBtn.onclick = null;
+      if (el.unloadDeleteAbortBtn) el.unloadDeleteAbortBtn.onclick = null;
       el.unloadDeleteDialog.removeEventListener('close', onClose);
-      resolve(result);
+      if (el.unloadDeleteDialog.open) {
+        el.unloadDeleteDialog.returnValue = choice;
+        el.unloadDeleteDialog.close(choice);
+      }
+      resolve(choice);
     }
     function onClose() {
-      const ok = el.unloadDeleteDialog.returnValue === 'unload';
-      cleanup({
-        proceed: ok && !onlyActive,
-        unloadFirst: ok && readyIds.length > 0,
-        ids: deletableIds
-      });
+      // Esc → пропустить этот ивент; «Отменить всё» задаёт returnValue=abort до close.
+      const v = el.unloadDeleteDialog.returnValue;
+      finish(v === 'unload' || v === 'skip' || v === 'abort' ? v : 'skip');
     }
-    if (el.unloadDeleteConfirmBtn && !onlyActive) {
-      el.unloadDeleteConfirmBtn.onclick = function () {
-        el.unloadDeleteDialog.returnValue = 'unload';
-        el.unloadDeleteDialog.close('unload');
-      };
+    if (el.unloadDeleteConfirmBtn) {
+      el.unloadDeleteConfirmBtn.onclick = function () { finish('unload'); };
+    }
+    if (el.unloadDeleteSkipBtn) {
+      el.unloadDeleteSkipBtn.onclick = function () { finish('skip'); };
+    }
+    if (el.unloadDeleteAbortBtn) {
+      el.unloadDeleteAbortBtn.onclick = function () { finish('abort'); };
     }
     el.unloadDeleteDialog.addEventListener('close', onClose);
     el.unloadDeleteDialog.showModal();
   });
+}
+
+/** По каждому Ready/Active — свой message box. */
+async function askPerEventDeletePlan(ids, readyEvents, activeEvents) {
+  const activeIds = {};
+  (activeEvents || []).forEach(function (ev) {
+    if (ev && ev.eventId) activeIds[String(ev.eventId)] = ev;
+  });
+  const readyById = {};
+  (readyEvents || []).forEach(function (ev) {
+    if (ev && ev.eventId) readyById[String(ev.eventId)] = ev;
+  });
+
+  const toUnloadIds = [];
+  const unloadItemIds = [];
+  const skipped = [];
+  const blockedActive = [];
+
+  for (var i = 0; i < ids.length; i++) {
+    const id = String(ids[i]);
+    if (activeIds[id]) {
+      const choice = await askOneEventDecision(activeIds[id], { mode: 'active' });
+      if (choice === 'abort') {
+        return { proceed: false, aborted: true };
+      }
+      blockedActive.push(id);
+      skipped.push(id);
+      continue;
+    }
+    if (readyById[id]) {
+      const choice = await askOneEventDecision(readyById[id], { mode: 'ready' });
+      if (choice === 'abort') {
+        return { proceed: false, aborted: true };
+      }
+      if (choice === 'skip') {
+        skipped.push(id);
+        continue;
+      }
+      toUnloadIds.push(id);
+      (readyById[id].itemIds || []).forEach(function (itemId) {
+        if (itemId && unloadItemIds.indexOf(itemId) === -1) unloadItemIds.push(itemId);
+      });
+      continue;
+    }
+    // Обычный ивент без Ready/Active — удаляем как обычно.
+    toUnloadIds.push(id);
+  }
+
+  const idsToDelete = toUnloadIds.slice();
+  return {
+    proceed: idsToDelete.length > 0,
+    aborted: false,
+    unloadFirst: unloadItemIds.length > 0,
+    ids: idsToDelete,
+    unloadItemIds: unloadItemIds,
+    activeEventIds: Object.keys(activeIds),
+    skipped: skipped,
+    blockedActive: blockedActive
+  };
 }
 
 async function deleteSelected() {
@@ -1867,40 +1903,41 @@ async function deleteSelected() {
   if (!ids.length) return;
 
   el.deleteBtn.disabled = true;
-  var ready = [];
-  var active = [];
+  var readyEvents = [];
+  var activeEvents = [];
+  var loadedUsages = [];
   try {
     const preview = await withLoading(
       'Проверка статусов…',
       function () { return api('POST', '/api/events/delete-preview', { ids: ids }); },
       'Ищу Ready и Active в Carrot'
     );
-    ready = (preview && preview.ready) ? preview.ready : [];
-    active = (preview && preview.active) ? preview.active : [];
-    if ((!ready.length && !active.length) && preview && preview.loaded) {
-      ready = (preview.loaded || []).filter(function (u) {
-        return Number(u.status) >= 1 && Number(u.status) < 3;
-      });
-      active = (preview.loaded || []).filter(function (u) {
-        return Number(u.status) >= 3;
-      });
-    }
+    readyEvents = (preview && preview.readyEvents) ? preview.readyEvents : [];
+    activeEvents = (preview && preview.activeEvents) ? preview.activeEvents : [];
+    loadedUsages = (preview && preview.loaded) ? preview.loaded : [];
   } catch (err) {
-    ready = [];
-    active = [];
+    readyEvents = [];
+    activeEvents = [];
+    loadedUsages = [];
   }
 
-  var unloadFirst = false;
-  var idsToDelete = ids;
-  if (ready.length || active.length) {
-    const decision = await askDeleteWithStatuses(ids, ready, active);
-    if (!decision.proceed) {
+  var plan;
+  if (readyEvents.length || activeEvents.length) {
+    plan = await askPerEventDeletePlan(ids, readyEvents, activeEvents);
+    if (plan.aborted) {
       el.deleteBtn.disabled = false;
       updateSelectionUi();
       return;
     }
-    unloadFirst = !!decision.unloadFirst;
-    idsToDelete = decision.ids && decision.ids.length ? decision.ids : ids;
+    if (!plan.proceed) {
+      showWarning(
+        'Нечего удалять',
+        'Все выбранные ивенты пропущены или находятся в эфире (Active).'
+      );
+      el.deleteBtn.disabled = false;
+      updateSelectionUi();
+      return;
+    }
   } else {
     if (ids.length === 1) {
       el.confirmText.textContent =
@@ -1920,12 +1957,19 @@ async function deleteSelected() {
       updateSelectionUi();
       return;
     }
+    plan = {
+      proceed: true,
+      unloadFirst: false,
+      ids: ids,
+      unloadItemIds: [],
+      activeEventIds: []
+    };
   }
 
-  if (!idsToDelete.length) {
+  if (!plan.ids || !plan.ids.length) {
     showWarning(
       'Нечего удалять',
-      'Все выбранные ивенты в эфире (Active). Сначала снимите их с эфира в Carrot.'
+      'Все выбранные ивенты пропущены или находятся в эфире (Active).'
     );
     el.deleteBtn.disabled = false;
     updateSelectionUi();
@@ -1934,16 +1978,19 @@ async function deleteSelected() {
 
   try {
     const data = await withLoading(
-      unloadFirst ? 'Выгрузка Ready и удаление…' : 'Удаление ивентов…',
+      plan.unloadFirst ? 'Выгрузка Ready и удаление…' : 'Удаление ивентов…',
       function () {
         return api('POST', '/api/events/delete', {
-          ids: idsToDelete,
-          unloadFirst: unloadFirst
+          ids: plan.ids,
+          unloadFirst: !!plan.unloadFirst,
+          unloadItemIds: plan.unloadItemIds || [],
+          activeEventIds: plan.activeEventIds || [],
+          loadedUsages: loadedUsages
         });
       },
-      unloadFirst
-        ? ('Выгружаю Ready, затем удаляю: ' + idsToDelete.length)
-        : ('Удаляется: ' + idsToDelete.length)
+      plan.unloadFirst
+        ? ('Выгружаю Ready, затем удаляю: ' + plan.ids.length)
+        : ('Удаляется: ' + plan.ids.length)
     );
     showDeleteResult(data);
   } catch (err) {
