@@ -1790,7 +1790,7 @@ function askOneEventDecision(ev, opts) {
     if (el.unloadDeleteText) {
       el.unloadDeleteText.textContent = mode === 'active'
         ? 'Этот ивент сейчас в эфире. Удалять Active нельзя — сначала снимите его с эфира в Carrot.'
-        : 'Ивент загружен в Carrot (Ready). Выгрузите его, чтобы удалить, или пропустите.';
+        : 'Ивент загружен в Carrot (Ready). Решение только для этого ивента — следующие спросят отдельно.';
     }
     fillEventDecisionList(ev);
 
@@ -1804,42 +1804,74 @@ function askOneEventDecision(ev, opts) {
     }
     if (el.unloadDeleteAbortBtn) {
       el.unloadDeleteAbortBtn.hidden = false;
+      el.unloadDeleteAbortBtn.textContent = 'Отменить всё';
     }
 
     var settled = false;
-    function finish(choice) {
-      if (settled) return;
-      settled = true;
+    var chosen = 'skip';
+
+    function cleanup() {
       if (el.unloadDeleteConfirmBtn) el.unloadDeleteConfirmBtn.onclick = null;
       if (el.unloadDeleteSkipBtn) el.unloadDeleteSkipBtn.onclick = null;
       if (el.unloadDeleteAbortBtn) el.unloadDeleteAbortBtn.onclick = null;
+      el.unloadDeleteDialog.removeEventListener('cancel', onCancel);
       el.unloadDeleteDialog.removeEventListener('close', onClose);
+    }
+
+    function finish(choice) {
+      if (settled) return;
+      settled = true;
+      chosen = choice;
+      cleanup();
       if (el.unloadDeleteDialog.open) {
         el.unloadDeleteDialog.returnValue = choice;
-        el.unloadDeleteDialog.close(choice);
+        el.unloadDeleteDialog.close();
       }
-      resolve(choice);
+      // Ждём тик: иначе close от этого окна может сразу закрыть следующий диалог
+      // со старым returnValue='unload' и «подтвердить» все остальные Ready без спроса.
+      setTimeout(function () {
+        resolve(choice);
+      }, 0);
     }
+
+    function onCancel(e) {
+      // Esc — только пропуск текущего, не abort всей операции.
+      e.preventDefault();
+      finish('skip');
+    }
+
     function onClose() {
-      // Esc → пропустить этот ивент; «Отменить всё» задаёт returnValue=abort до close.
-      const v = el.unloadDeleteDialog.returnValue;
-      finish(v === 'unload' || v === 'skip' || v === 'abort' ? v : 'skip');
+      // Fallback: unload принимаем только с кнопки (chosen уже выставлен в finish).
+      // Нельзя читать returnValue — он остаётся от предыдущего окна.
+      if (!settled) finish(chosen === 'abort' ? 'abort' : 'skip');
     }
+
     if (el.unloadDeleteConfirmBtn) {
-      el.unloadDeleteConfirmBtn.onclick = function () { finish('unload'); };
+      el.unloadDeleteConfirmBtn.onclick = function (e) {
+        e.preventDefault();
+        finish('unload');
+      };
     }
     if (el.unloadDeleteSkipBtn) {
-      el.unloadDeleteSkipBtn.onclick = function () { finish('skip'); };
+      el.unloadDeleteSkipBtn.onclick = function (e) {
+        e.preventDefault();
+        finish('skip');
+      };
     }
     if (el.unloadDeleteAbortBtn) {
-      el.unloadDeleteAbortBtn.onclick = function () { finish('abort'); };
+      el.unloadDeleteAbortBtn.onclick = function (e) {
+        e.preventDefault();
+        finish('abort');
+      };
     }
+    el.unloadDeleteDialog.addEventListener('cancel', onCancel);
     el.unloadDeleteDialog.addEventListener('close', onClose);
+    el.unloadDeleteDialog.returnValue = '';
     el.unloadDeleteDialog.showModal();
   });
 }
 
-/** По каждому Ready/Active — свой message box. */
+/** По каждому Ready/Active — свой message box; unload только для текущего. */
 async function askPerEventDeletePlan(ids, readyEvents, activeEvents) {
   const activeIds = {};
   (activeEvents || []).forEach(function (ev) {
@@ -1850,7 +1882,7 @@ async function askPerEventDeletePlan(ids, readyEvents, activeEvents) {
     if (ev && ev.eventId) readyById[String(ev.eventId)] = ev;
   });
 
-  const toUnloadIds = [];
+  const idsToDelete = [];
   const unloadItemIds = [];
   const skipped = [];
   const blockedActive = [];
@@ -1871,21 +1903,21 @@ async function askPerEventDeletePlan(ids, readyEvents, activeEvents) {
       if (choice === 'abort') {
         return { proceed: false, aborted: true };
       }
-      if (choice === 'skip') {
+      if (choice !== 'unload') {
         skipped.push(id);
         continue;
       }
-      toUnloadIds.push(id);
+      // Только этот Ready — следующие всё ещё ждут своего окна.
+      idsToDelete.push(id);
       (readyById[id].itemIds || []).forEach(function (itemId) {
         if (itemId && unloadItemIds.indexOf(itemId) === -1) unloadItemIds.push(itemId);
       });
       continue;
     }
-    // Обычный ивент без Ready/Active — удаляем как обычно.
-    toUnloadIds.push(id);
+    // Обычный ивент без Ready/Active — удаляем без unload.
+    idsToDelete.push(id);
   }
 
-  const idsToDelete = toUnloadIds.slice();
   return {
     proceed: idsToDelete.length > 0,
     aborted: false,
