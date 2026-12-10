@@ -150,6 +150,10 @@ const el = {
   excelTemplateSelect: document.getElementById('excelTemplateSelect'),
   excelPickFileBtn: document.getElementById('excelPickFileBtn'),
   excelImportInput: document.getElementById('excelImportInput'),
+  excelPlaylistModeAuto: document.getElementById('excelPlaylistModeAuto'),
+  excelPlaylistModeManual: document.getElementById('excelPlaylistModeManual'),
+  excelPlaylistPreview: document.getElementById('excelPlaylistPreview'),
+  excelPlaylistNameInput: document.getElementById('excelPlaylistNameInput'),
   excelMediaFolderBlock: document.getElementById('excelMediaFolderBlock'),
   excelMediaFolderPath: document.getElementById('excelMediaFolderPath'),
   excelMediaFolderPickBtn: document.getElementById('excelMediaFolderPickBtn'),
@@ -2631,9 +2635,61 @@ function fillExcelTemplateSelect() {
   }
 }
 
+function selectedExcelTemplateName() {
+  if (!el.excelTemplateSelect || !el.excelTemplateSelect.value) return '';
+  const opt = el.excelTemplateSelect.options[el.excelTemplateSelect.selectedIndex];
+  return (opt && opt.textContent ? opt.textContent : '').trim();
+}
+
+function formatExcelPlaylistStamp(date) {
+  const d = date || new Date();
+  function pad(n) { return n < 10 ? '0' + n : String(n); }
+  return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear() +
+    ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function buildAutoExcelPlaylistName() {
+  const tpl = selectedExcelTemplateName() || 'Excel';
+  return tpl + ' ' + formatExcelPlaylistStamp();
+}
+
+function isExcelPlaylistManual() {
+  return !!(el.excelPlaylistModeManual && el.excelPlaylistModeManual.checked);
+}
+
+function syncExcelPlaylistNameUi() {
+  const manual = isExcelPlaylistManual();
+  const autoName = buildAutoExcelPlaylistName();
+  if (el.excelPlaylistPreview) {
+    el.excelPlaylistPreview.textContent = autoName;
+  }
+  if (el.excelPlaylistNameInput) {
+    el.excelPlaylistNameInput.disabled = !manual;
+    if (!manual) {
+      el.excelPlaylistNameInput.value = autoName;
+    } else if (!String(el.excelPlaylistNameInput.value || '').trim()) {
+      el.excelPlaylistNameInput.value = autoName;
+    }
+  }
+}
+
+function resolveExcelPlaylistName() {
+  if (isExcelPlaylistManual()) {
+    const manual = el.excelPlaylistNameInput
+      ? String(el.excelPlaylistNameInput.value || '').trim()
+      : '';
+    if (!manual) {
+      throw new Error('Укажи имя плейлиста или выбери автоимя.');
+    }
+    return manual;
+  }
+  return buildAutoExcelPlaylistName();
+}
+
 async function openExcelImportDialog() {
   syncMediaFolderUiPlacement();
   fillExcelTemplateSelect();
+  syncExcelPlaylistNameUi();
   if (el.excelPickFileBtn) {
     el.excelPickFileBtn.disabled = !(el.excelTemplateSelect && el.excelTemplateSelect.value);
   }
@@ -2643,6 +2699,7 @@ async function openExcelImportDialog() {
   try {
     await ensureTemplatesLoaded(false);
     fillExcelTemplateSelect();
+    syncExcelPlaylistNameUi();
   } catch (err) {
     toast('Шаблоны: ' + err.message, 'err');
   }
@@ -2711,6 +2768,13 @@ async function importEventsFromExcel(file) {
     showWarning('Нужен шаблон', 'Сначала выбери шаблон в диалоге импорта Excel.');
     return;
   }
+  var playlistName;
+  try {
+    playlistName = resolveExcelPlaylistName();
+  } catch (nameErr) {
+    showWarning('Имя плейлиста', nameErr.message || String(nameErr));
+    return;
+  }
   const folderLabel = getMediaFolderLabel();
   if (el.excelImportDialog && el.excelImportDialog.open) {
     el.excelImportDialog.close();
@@ -2729,6 +2793,7 @@ async function importEventsFromExcel(file) {
       fd.append('file', file, file.name);
       fd.append('templateId', templateId);
       fd.append('autoName', isAutoNameEnabled() ? '1' : '0');
+      fd.append('playlistName', playlistName);
       mediaFiles.forEach(function (mf) {
         fd.append('mediaFiles', mf, mf.name);
       });
@@ -2738,7 +2803,9 @@ async function importEventsFromExcel(file) {
       const res = await postFormWithProgress('/api/events/import-excel', fd, function (pct) {
         updateLoading(
           'Импорт Excel',
-          pct < 100 ? (what + ': ' + pct + '%') : 'Создаю ивенты и загружаю медиа в Carrot…'
+          pct < 100
+            ? (what + ': ' + pct + '%')
+            : 'Создаю ивенты, плейлист и загружаю медиа…'
         );
       });
       const text = res.text;
@@ -2760,15 +2827,26 @@ async function importEventsFromExcel(file) {
       }
       return parsed;
     },
-    file.name + (folderLabel ? '\nПапка медиа: ' + folderLabel : '')
+    file.name +
+      '\nПлейлист: ' + playlistName +
+      (folderLabel ? '\nПапка медиа: ' + folderLabel : '')
   );
 
   const created = (json && json.created) ? json.created : [];
   const skipped = (json && json.skipped) ? json.skipped : [];
   const media = (json && json.media) ? json.media : {};
+  const playlist = (json && json.playlist) ? json.playlist : null;
   state.mediaLoaded = false;
 
   var lines = ['Создано ивентов: ' + created.length + '.'];
+  if (playlist && playlist.ok) {
+    lines.push(
+      'Плейлист «' + (playlist.name || playlistName) + '»: ' +
+      (playlist.items || 0) + ' элемент(ов).'
+    );
+  } else if (playlist && playlist.error) {
+    lines.push('Плейлист не создан: ' + playlist.error);
+  }
   if (skipped.length) lines.push('Пропущено строк: ' + skipped.length + '.');
   if (media.uploaded) lines.push('Загружено медиа в Carrot: ' + media.uploaded + '.');
   if (media.reused) lines.push('Медиа уже было в Carrot: ' + media.reused + '.');
@@ -2781,12 +2859,15 @@ async function importEventsFromExcel(file) {
 
   if (!created.length) {
     showError('Импорт Excel не создал ивенты', lines.join(' '), detail);
-  } else if (skipped.length) {
+  } else if ((playlist && playlist.error) || skipped.length) {
     showWarning('Импорт завершён с замечаниями', lines.join('\n'), detail);
   } else {
     showSuccess('Импорт Excel выполнен', lines.join('\n'));
   }
-  if (created.length) await refreshEventsView();
+  if (created.length) {
+    try { await loadPlaylists(); } catch (e) { /* ignore */ }
+    await refreshEventsView();
+  }
   return json;
 }
 
@@ -2798,11 +2879,24 @@ if (el.excelImportBtn) {
     });
   });
 }
+if (el.excelPlaylistModeAuto) {
+  el.excelPlaylistModeAuto.addEventListener('change', syncExcelPlaylistNameUi);
+}
+if (el.excelPlaylistModeManual) {
+  el.excelPlaylistModeManual.addEventListener('change', function () {
+    syncExcelPlaylistNameUi();
+    if (el.excelPlaylistNameInput && isExcelPlaylistManual()) {
+      el.excelPlaylistNameInput.focus();
+      el.excelPlaylistNameInput.select();
+    }
+  });
+}
 if (el.excelTemplateSelect) {
   el.excelTemplateSelect.addEventListener('change', function () {
     if (el.excelPickFileBtn) {
       el.excelPickFileBtn.disabled = !el.excelTemplateSelect.value;
     }
+    syncExcelPlaylistNameUi();
   });
 }
 if (el.excelPickFileBtn && el.excelImportInput) {

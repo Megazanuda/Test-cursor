@@ -610,6 +610,52 @@ input:focus, .filter:focus, textarea:focus, .settings-input:focus,
   max-width: none;
 }
 
+.excel-playlist-field {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.65rem 0.75rem 0.8rem;
+  margin: 0.75rem 0 1rem;
+  gap: 0.4rem;
+}
+
+.excel-playlist-field legend {
+  padding: 0 0.2rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.excel-playlist-option {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.92rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.excel-playlist-preview {
+  margin: 0 0 0.25rem 1.55rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.excel-playlist-name {
+  width: 100%;
+  margin-top: 0.15rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--head);
+  color: var(--text);
+  font: inherit;
+}
+
+.excel-playlist-name:disabled {
+  opacity: 0.55;
+}
+
 .pane-head {
   display: flex;
   align-items: flex-start;

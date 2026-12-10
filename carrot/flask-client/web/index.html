@@ -214,6 +214,20 @@
           <option value="">— выбери шаблон —</option>
         </select>
       </label>
+      <fieldset class="excel-import-field excel-playlist-field">
+        <legend>Плейлист для ивентов</legend>
+        <label class="excel-playlist-option">
+          <input type="radio" name="excelPlaylistMode" id="excelPlaylistModeAuto" value="auto" checked />
+          <span>Автоимя: шаблон + дата</span>
+        </label>
+        <p class="excel-playlist-preview" id="excelPlaylistPreview">—</p>
+        <label class="excel-playlist-option">
+          <input type="radio" name="excelPlaylistMode" id="excelPlaylistModeManual" value="manual" />
+          <span>Задать имя вручную</span>
+        </label>
+        <input type="text" id="excelPlaylistNameInput" class="excel-playlist-name"
+          placeholder="Имя плейлиста" disabled autocomplete="off" />
+      </fieldset>
       <div class="excel-import-field" id="excelMediaFolderBlock" hidden>
         <span>Папка медиа</span>
         <p class="settings-path" id="excelMediaFolderPath">папка не выбрана</p>

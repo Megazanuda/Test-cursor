@@ -369,6 +369,294 @@ def delete_event_via_ws(
     )
 
 
+EMPTY_GUID = "00000000-0000-0000-0000-000000000000"
+
+
+def create_playlist_via_ws(
+    ws_url: str,
+    login: str,
+    password: str,
+    *,
+    playlist_id: str,
+    playlist_name: str,
+    playlist_group_id: str = EMPTY_GUID,
+    timeout_ms: int = 20000,
+) -> dict[str, Any]:
+    """Создать плейлист через WS AddPlaylist (порт 24710)."""
+    if not ws_url:
+        raise CarrotError(
+            "Не задан WebSocket URL (CARROT_WS_URL или хост из CARROT_BASE_URL)"
+        )
+    if not login or not password:
+        raise ValueError("login/password обязательны для WS")
+    pl_id = str(playlist_id).strip() or str(uuid.uuid4())
+    pl_name = str(playlist_name or "").strip() or "Excel import"
+    group_id = str(playlist_group_id or EMPTY_GUID).strip() or EMPTY_GUID
+
+    sess = _WsSession(ws_url, max(timeout_ms, 20000))
+
+    def on_message(text: str) -> None:
+        if sess.stage == "wait-client-id" and re.search(r'CmdGroup="ClientID"', text):
+            sess.send_handshake_login(login, password)
+            return
+        if sess.stage == "login":
+            if re.search(r'CmdName="LoginError"', text):
+                m = re.search(r"<Message>([\s\S]*?)</Message>", text)
+                raise CarrotError(
+                    "WS LoginError: " + (m.group(1) if m else "неверный логин/пароль")
+                )
+            if re.search(r'CmdName="LoginOk"', text):
+                sess.stage = "add-playlist"
+                sess.send(
+                    f'<Command CmdGroup="Playlists" CmdName="AddPlaylist" '
+                    f'MessageId="{sess.next_id()}">'
+                    "<Playlist>"
+                    f"<Id>{xml_escape(pl_id)}</Id>"
+                    f"<Name>{xml_escape(pl_name)}</Name>"
+                    "<Created>01.01.0001 0:00:00</Created>"
+                    "<Changed>01.01.0001 0:00:00</Changed>"
+                    "<IsSystem>false</IsSystem>"
+                    f"<PlaylistGroupId>{xml_escape(group_id)}</PlaylistGroupId>"
+                    "<ScenarioList />"
+                    "</Playlist></Command>"
+                )
+                return
+        if sess.stage == "add-playlist":
+            if re.search(r'CmdName="PlaylistAdded"', text):
+                sess.finish_ok(
+                    {
+                        "id": pl_id,
+                        "name": pl_name,
+                        "playlistGroupId": group_id,
+                        "via": "websocket",
+                    }
+                )
+                return
+            if (
+                re.search(r'CmdName="[^"]*Error[^"]*"', text)
+                or re.search(r'CmdGroup="Error"', text)
+            ):
+                m = (
+                    re.search(r"<Message>([\s\S]*?)</Message>", text)
+                    or re.search(r"<Description>([\s\S]*?)</Description>", text)
+                    or re.search(r'CmdName="([^"]+)"', text)
+                )
+                raise CarrotError(
+                    "Не удалось создать плейлист: "
+                    + decode_carrot_text(m.group(1) if m else text[:260])
+                )
+
+    return sess.run(
+        on_message,
+        "Порт 24710 должен быть доступен с этой машины.",
+    )
+
+
+def fill_playlist_events_via_ws(
+    ws_url: str,
+    login: str,
+    password: str,
+    *,
+    playlist_id: str,
+    events: list[dict[str, Any]],
+    scenario_name: Optional[str] = None,
+    scenario_id: Optional[str] = None,
+    timeout_ms: int = 60000,
+) -> dict[str, Any]:
+    """
+    Положить ивенты в плейлист: AddScenario → CreateScenarioItem×N → UpdateScenario.
+
+    events: [{id, name?}]. scenario_id можно передать готовый (уже есть в плейлисте).
+    """
+    if not events:
+        return {
+            "playlistId": playlist_id,
+            "scenarioId": scenario_id or "",
+            "items": [],
+            "via": "websocket",
+        }
+    if not ws_url:
+        raise CarrotError(
+            "Не задан WebSocket URL (CARROT_WS_URL или хост из CARROT_BASE_URL)"
+        )
+    if not login or not password:
+        raise ValueError("login/password обязательны для WS")
+
+    pl_id = str(playlist_id).strip()
+    if not pl_id:
+        raise ValueError("playlist_id обязателен")
+    sc_id = str(scenario_id or "").strip() or str(uuid.uuid4())
+    sc_name = str(scenario_name or "").strip() or "Import"
+    need_add_scenario = not bool(str(scenario_id or "").strip())
+
+    items_plan: list[dict[str, str]] = []
+    for ev in events:
+        eid = str((ev or {}).get("id") or "").strip()
+        if not eid:
+            continue
+        items_plan.append(
+            {
+                "id": str(uuid.uuid4()),
+                "eventId": eid,
+                "name": str((ev or {}).get("name") or eid).strip() or eid,
+            }
+        )
+    if not items_plan:
+        return {
+            "playlistId": pl_id,
+            "scenarioId": sc_id,
+            "items": [],
+            "via": "websocket",
+        }
+
+    sess = _WsSession(ws_url, max(timeout_ms, 60000))
+    index = {"i": 0}
+    created_items: list[dict[str, str]] = []
+    flags = {"scenario_started": False, "update_sent": False}
+
+    def send_create_item() -> None:
+        if index["i"] >= len(items_plan):
+            if flags["update_sent"]:
+                return
+            flags["update_sent"] = True
+            # Все элементы созданы — прописать их в историю.
+            sess.stage = "update-scenario"
+            guids = "".join(
+                f"<ScenarioItemGuid>{xml_escape(it['id'])}</ScenarioItemGuid>"
+                for it in items_plan
+            )
+            sess.send(
+                f'<Command CmdGroup="Playlists" CmdName="UpdateScenario" '
+                f'MessageId="{sess.next_id()}">'
+                "<Scenario>"
+                f"<Id>{xml_escape(sc_id)}</Id>"
+                f"<Name>{xml_escape(sc_name)}</Name>"
+                "<Created>01.01.0001 0:00:00</Created>"
+                "<Changed>01.01.0001 0:00:00</Changed>"
+                f"<PlaylistId>{xml_escape(pl_id)}</PlaylistId>"
+                f"<ScenarioItemsGuidsList>{guids}</ScenarioItemsGuidsList>"
+                "</Scenario></Command>"
+            )
+            return
+        sess.stage = "create-item"
+        it = items_plan[index["i"]]
+        sess.send(
+            f'<Command CmdGroup="Playlists" CmdName="CreateScenarioItem" '
+            f'MessageId="{sess.next_id()}">'
+            "<ScenarioItem>"
+            f"<Id>{xml_escape(it['id'])}</Id>"
+            f"<Name>{xml_escape(it['name'])}</Name>"
+            f"<EventId>{xml_escape(it['eventId'])}</EventId>"
+            f"<ScenarioId>{xml_escape(sc_id)}</ScenarioId>"
+            "</ScenarioItem></Command>"
+        )
+
+    def on_message(text: str) -> None:
+        if sess.stage == "wait-client-id" and re.search(r'CmdGroup="ClientID"', text):
+            sess.send_handshake_login(login, password)
+            return
+        if sess.stage == "login":
+            if re.search(r'CmdName="LoginError"', text):
+                m = re.search(r"<Message>([\s\S]*?)</Message>", text)
+                raise CarrotError(
+                    "WS LoginError: " + (m.group(1) if m else "неверный логин/пароль")
+                )
+            if re.search(r'CmdName="LoginOk"', text):
+                if need_add_scenario:
+                    sess.stage = "add-scenario"
+                    sess.send(
+                        f'<Command CmdGroup="Playlists" CmdName="AddScenario" '
+                        f'MessageId="{sess.next_id()}">'
+                        "<Scenario>"
+                        f"<Id>{xml_escape(sc_id)}</Id>"
+                        f"<Name>{xml_escape(sc_name)}</Name>"
+                        "<Created>01.01.0001 0:00:00</Created>"
+                        "<Changed>01.01.0001 0:00:00</Changed>"
+                        f"<PlaylistId>{xml_escape(pl_id)}</PlaylistId>"
+                        "</Scenario></Command>"
+                    )
+                else:
+                    send_create_item()
+                return
+        if sess.stage == "add-scenario":
+            # Ответа ScenarioAdded нет — ждём PlaylistUpdated / PlaylistGroupUpdated.
+            if re.search(
+                r'CmdName="PlaylistUpdated"|CmdName="PlaylistGroupUpdated"', text
+            ):
+                if flags["scenario_started"]:
+                    return
+                flags["scenario_started"] = True
+                send_create_item()
+                return
+            if (
+                re.search(r'CmdName="[^"]*Error[^"]*"', text)
+                or re.search(r'CmdGroup="Error"', text)
+            ):
+                m = (
+                    re.search(r"<Message>([\s\S]*?)</Message>", text)
+                    or re.search(r"<Description>([\s\S]*?)</Description>", text)
+                    or re.search(r'CmdName="([^"]+)"', text)
+                )
+                raise CarrotError(
+                    "Не удалось создать историю в плейлисте: "
+                    + decode_carrot_text(m.group(1) if m else text[:260])
+                )
+        if sess.stage == "create-item":
+            if re.search(r'CmdName="ScenarioItemAdded"', text):
+                created_items.append(dict(items_plan[index["i"]]))
+                index["i"] += 1
+                send_create_item()
+                return
+            if (
+                re.search(r'CmdName="[^"]*Error[^"]*"', text)
+                or re.search(r'CmdGroup="Error"', text)
+            ):
+                m = (
+                    re.search(r"<Message>([\s\S]*?)</Message>", text)
+                    or re.search(r"<Description>([\s\S]*?)</Description>", text)
+                    or re.search(r'CmdName="([^"]+)"', text)
+                )
+                cur = items_plan[index["i"]] if index["i"] < len(items_plan) else {}
+                raise CarrotError(
+                    "Не удалось добавить ивент «"
+                    + str(cur.get("name") or cur.get("eventId") or "?")
+                    + "» в плейлист: "
+                    + decode_carrot_text(m.group(1) if m else text[:260])
+                )
+        if sess.stage == "update-scenario":
+            if re.search(r'CmdName="ScenarioUpdated"', text) or (
+                re.search(r'CmdName="PlaylistUpdated"', text) and created_items
+            ):
+                sess.finish_ok(
+                    {
+                        "playlistId": pl_id,
+                        "scenarioId": sc_id,
+                        "scenarioName": sc_name,
+                        "items": created_items,
+                        "via": "websocket",
+                    }
+                )
+                return
+            if (
+                re.search(r'CmdName="[^"]*Error[^"]*"', text)
+                or re.search(r'CmdGroup="Error"', text)
+            ):
+                m = (
+                    re.search(r"<Message>([\s\S]*?)</Message>", text)
+                    or re.search(r"<Description>([\s\S]*?)</Description>", text)
+                    or re.search(r'CmdName="([^"]+)"', text)
+                )
+                raise CarrotError(
+                    "Не удалось обновить историю плейлиста: "
+                    + decode_carrot_text(m.group(1) if m else text[:260])
+                )
+
+    return sess.run(
+        on_message,
+        "Порт 24710 должен быть доступен с этой машины.",
+    )
+
+
 def create_events_via_ws(
     ws_url: str,
     login: str,
@@ -2445,6 +2733,194 @@ class CarrotClient:
         return self._request("GET", "/playlists/" + quote(str(playlist_id), safe=""))
 
     getPlaylist = get_playlist
+
+    @staticmethod
+    def _playlist_id_from_payload(payload: Any) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        for key in ("id", "Id", "playlistId", "PlaylistId"):
+            val = payload.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        nested = payload.get("playlist") or payload.get("Playlist") or payload.get("data")
+        if nested is not None and nested is not payload:
+            return CarrotClient._playlist_id_from_payload(nested)
+        return ""
+
+    @staticmethod
+    def _first_story_id(playlist: Any) -> str:
+        if not isinstance(playlist, dict):
+            return ""
+        stories = (
+            playlist.get("stories")
+            or playlist.get("Stories")
+            or playlist.get("scenarios")
+            or playlist.get("Scenarios")
+            or []
+        )
+        if isinstance(stories, list):
+            for st in stories:
+                if isinstance(st, dict):
+                    sid = st.get("id") or st.get("Id") or st.get("scenarioId")
+                    if sid:
+                        return str(sid).strip()
+                elif st:
+                    return str(st).strip()
+        for key in (
+            "scenarioList",
+            "ScenarioList",
+            "scenarioIds",
+            "ScenarioIds",
+            "storiesIds",
+        ):
+            lst = playlist.get(key)
+            if isinstance(lst, list) and lst:
+                first = lst[0]
+                if isinstance(first, dict):
+                    sid = (
+                        first.get("id")
+                        or first.get("Id")
+                        or first.get("scenarioId")
+                        or first.get("ScenarioId")
+                    )
+                    if sid:
+                        return str(sid).strip()
+                return str(first).strip()
+            if isinstance(lst, dict):
+                # XML→JSON иногда: { ScenarioId: "..." } или { ScenarioId: ["a","b"] }
+                for sk in ("ScenarioId", "scenarioId", "Id", "id"):
+                    val = lst.get(sk)
+                    if isinstance(val, list) and val:
+                        return str(val[0]).strip()
+                    if val:
+                        return str(val).strip()
+        return ""
+
+    def create_playlist(
+        self,
+        name: str,
+        *,
+        folder_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Создать плейлист.
+
+        Guide V.3: POST /playlists/create { playlistName, folderId? }.
+        Если REST не принял — WS AddPlaylist в корень (Guid.Empty).
+        """
+        pl_name = str(name or "").strip() or "Excel import"
+        folder = str(folder_id or "").strip() or None
+        rest_bodies: list[dict[str, Any]] = [
+            {"playlistName": pl_name},
+            {"name": pl_name, "playlistName": pl_name},
+        ]
+        if folder:
+            rest_bodies = [
+                {"playlistName": pl_name, "folderId": folder},
+                {"name": pl_name, "folderId": folder},
+            ] + rest_bodies
+
+        last_err: Optional[BaseException] = None
+        for body in rest_bodies:
+            for path in ("/playlists/create", "/playlists"):
+                r = self._try_once("POST", path, body)
+                if r["ok"]:
+                    data = r.get("data")
+                    pl_id = self._playlist_id_from_payload(data)
+                    if not pl_id and isinstance(data, dict):
+                        pl_id = self._playlist_id_from_payload(data.get("data"))
+                    if pl_id:
+                        return {
+                            "id": pl_id,
+                            "name": pl_name,
+                            "raw": data,
+                            "via": "rest",
+                        }
+                err = r.get("error")
+                if isinstance(err, Exception):
+                    last_err = err
+                # 404/405 — другой путь; иначе тоже пробуем дальше.
+                if r.get("httpStatus") and r["httpStatus"] not in (404, 405, 400, 422):
+                    # Явная бизнес-ошибка — сразу пользователю.
+                    if isinstance(err, CarrotError) and err.error_code:
+                        raise err
+
+        # REST не вышел — WS.
+        try:
+            return create_playlist_via_ws(
+                self.ws_url,
+                self.login,
+                self.password,
+                playlist_id=str(uuid.uuid4()),
+                playlist_name=pl_name,
+                playlist_group_id=folder or EMPTY_GUID,
+            )
+        except Exception as ws_err:
+            raw = ws_err if isinstance(ws_err, Exception) else last_err
+            msg = decode_carrot_text(str(raw) if raw else "") or "Не удалось создать плейлист"
+            raise CarrotError(msg, description=msg) from ws_err
+
+    createPlaylist = create_playlist
+
+    def attach_events_to_playlist(
+        self,
+        playlist_id: str,
+        events: list[dict[str, Any]],
+        *,
+        scenario_name: Optional[str] = None,
+        scenario_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Добавить ивенты в плейлист как элементы истории (WS CreateScenarioItem)."""
+        pl_id = str(playlist_id or "").strip()
+        if not pl_id:
+            raise ValueError("playlist_id обязателен")
+        sc_id = str(scenario_id or "").strip() or None
+        sc_name = str(scenario_name or "").strip() or None
+        if not sc_id:
+            try:
+                pl = self.get_playlist(pl_id) or {}
+                sc_id = self._first_story_id(pl) or None
+                if not sc_name and isinstance(pl, dict):
+                    sc_name = str(pl.get("name") or pl.get("Name") or "").strip() or None
+            except Exception:  # noqa: BLE001
+                sc_id = None
+        return fill_playlist_events_via_ws(
+            self.ws_url,
+            self.login,
+            self.password,
+            playlist_id=pl_id,
+            events=events,
+            scenario_name=sc_name,
+            scenario_id=sc_id,
+        )
+
+    attachEventsToPlaylist = attach_events_to_playlist
+
+    def create_playlist_with_events(
+        self,
+        name: str,
+        events: list[dict[str, Any]],
+        *,
+        folder_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Создать плейлист и положить в него созданные ивенты."""
+        playlist = self.create_playlist(name, folder_id=folder_id)
+        filled = self.attach_events_to_playlist(
+            str(playlist.get("id") or ""),
+            events,
+            scenario_name=str(playlist.get("name") or name or "Import"),
+        )
+        return {
+            "playlist": playlist,
+            "scenarioId": filled.get("scenarioId"),
+            "items": filled.get("items") or [],
+            "via": {
+                "playlist": playlist.get("via"),
+                "items": filled.get("via"),
+            },
+        }
+
+    createPlaylistWithEvents = create_playlist_with_events
 
     def get_story(self, story_id: str) -> Any:
         """Получить историю/сценарий по id."""
