@@ -235,11 +235,13 @@ class _WsSession:
             return True
         return False
 
-    def send_handshake_login(self, login: str, password: str) -> None:
+    def send_handshake_login(
+        self, login: str, password: str, app_name: str = "ticker-web"
+    ) -> None:
         self.stage = "login"
         self.send(
             f'<Command CmdGroup="HandShake" MessageId="{self.next_id()}">'
-            f"<AppName>ticker-web</AppName>"
+            f"<AppName>{xml_escape(app_name)}</AppName>"
             f"<SessionID>{self.session_id}</SessionID></Command>"
         )
         self.send(
@@ -371,6 +373,23 @@ def delete_event_via_ws(
 
 EMPTY_GUID = "00000000-0000-0000-0000-000000000000"
 
+# Playlist API (carrotsoftware/api connection.md) ждёт этот AppName в HandShake;
+# с «ticker-web» сервер отвечает «Unknown command name» на AddScenario и т.п.
+PLAYLIST_WS_APP_NAME = (
+    os.environ.get("CARROT_WS_PLAYLIST_APP_NAME") or "Web Playlist Client"
+).strip() or "Web Playlist Client"
+
+
+def _playlist_app_names() -> list[str]:
+    names = [PLAYLIST_WS_APP_NAME]
+    if "ticker-web" not in names:
+        names.append("ticker-web")
+    return names
+
+
+def _is_unknown_command(err: BaseException) -> bool:
+    return bool(re.search(r"unknown\s+command", str(err), re.I))
+
 
 def create_playlist_via_ws(
     ws_url: str,
@@ -381,6 +400,39 @@ def create_playlist_via_ws(
     playlist_name: str,
     playlist_group_id: str = EMPTY_GUID,
     timeout_ms: int = 20000,
+) -> dict[str, Any]:
+    """AddPlaylist; при «Unknown command» повтор с другим AppName."""
+    last: Optional[BaseException] = None
+    for app_name in _playlist_app_names():
+        try:
+            return _create_playlist_via_ws_once(
+                ws_url,
+                login,
+                password,
+                playlist_id=playlist_id,
+                playlist_name=playlist_name,
+                playlist_group_id=playlist_group_id,
+                timeout_ms=timeout_ms,
+                app_name=app_name,
+            )
+        except CarrotError as err:
+            last = err
+            if not _is_unknown_command(err):
+                raise
+    assert last is not None
+    raise last
+
+
+def _create_playlist_via_ws_once(
+    ws_url: str,
+    login: str,
+    password: str,
+    *,
+    playlist_id: str,
+    playlist_name: str,
+    playlist_group_id: str,
+    timeout_ms: int,
+    app_name: str,
 ) -> dict[str, Any]:
     """Создать плейлист через WS AddPlaylist (порт 24710)."""
     if not ws_url:
@@ -397,7 +449,7 @@ def create_playlist_via_ws(
 
     def on_message(text: str) -> None:
         if sess.stage == "wait-client-id" and re.search(r'CmdGroup="ClientID"', text):
-            sess.send_handshake_login(login, password)
+            sess.send_handshake_login(login, password, app_name)
             return
         if sess.stage == "login":
             if re.search(r'CmdName="LoginError"', text):
@@ -467,7 +519,48 @@ def fill_playlist_events_via_ws(
     Положить ивенты в плейлист: AddScenario → CreateScenarioItem×N → UpdateScenario.
 
     events: [{id, name?}]. scenario_id можно передать готовый (уже есть в плейлисте).
+    При «Unknown command» повтор с другим AppName (история, если уже создана, не дублируется).
     """
+    sc_id = str(scenario_id or "").strip() or str(uuid.uuid4())
+    progress = {"scenarioCreated": bool(str(scenario_id or "").strip())}
+    last: Optional[BaseException] = None
+    for app_name in _playlist_app_names():
+        try:
+            return _fill_playlist_events_via_ws_once(
+                ws_url,
+                login,
+                password,
+                playlist_id=playlist_id,
+                events=events,
+                scenario_name=scenario_name,
+                scenario_id=sc_id,
+                need_add_scenario=not progress["scenarioCreated"],
+                progress=progress,
+                timeout_ms=timeout_ms,
+                app_name=app_name,
+            )
+        except CarrotError as err:
+            last = err
+            if not _is_unknown_command(err):
+                raise
+    assert last is not None
+    raise last
+
+
+def _fill_playlist_events_via_ws_once(
+    ws_url: str,
+    login: str,
+    password: str,
+    *,
+    playlist_id: str,
+    events: list[dict[str, Any]],
+    scenario_name: Optional[str],
+    scenario_id: str,
+    need_add_scenario: bool,
+    progress: dict[str, bool],
+    timeout_ms: int,
+    app_name: str,
+) -> dict[str, Any]:
     if not events:
         return {
             "playlistId": playlist_id,
@@ -487,7 +580,6 @@ def fill_playlist_events_via_ws(
         raise ValueError("playlist_id обязателен")
     sc_id = str(scenario_id or "").strip() or str(uuid.uuid4())
     sc_name = str(scenario_name or "").strip() or "Import"
-    need_add_scenario = not bool(str(scenario_id or "").strip())
 
     items_plan: list[dict[str, str]] = []
     for ev in events:
@@ -553,7 +645,7 @@ def fill_playlist_events_via_ws(
 
     def on_message(text: str) -> None:
         if sess.stage == "wait-client-id" and re.search(r'CmdGroup="ClientID"', text):
-            sess.send_handshake_login(login, password)
+            sess.send_handshake_login(login, password, app_name)
             return
         if sess.stage == "login":
             if re.search(r'CmdName="LoginError"', text):
@@ -586,6 +678,7 @@ def fill_playlist_events_via_ws(
                 if flags["scenario_started"]:
                     return
                 flags["scenario_started"] = True
+                progress["scenarioCreated"] = True
                 send_create_item()
                 return
             if (

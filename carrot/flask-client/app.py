@@ -869,9 +869,11 @@ def api_events_import_excel():
         "error": "",
     }
     if created:
+        pl: dict[str, Any] = {}
         try:
-            pl_result = client.create_playlist_with_events(
-                playlist_name,
+            pl = client.create_playlist(playlist_name)
+            filled = client.attach_events_to_playlist(
+                str(pl.get("id") or ""),
                 [
                     {
                         "id": str(c.get("id") or ""),
@@ -880,14 +882,14 @@ def api_events_import_excel():
                     for c in created
                     if c and c.get("id")
                 ],
+                scenario_name=str(pl.get("name") or playlist_name),
             )
-            pl = pl_result.get("playlist") or {}
-            items = pl_result.get("items") or []
+            items = filled.get("items") or []
             playlist_report = {
                 "ok": True,
                 "name": pl.get("name") or playlist_name,
                 "id": pl.get("id") or "",
-                "scenarioId": pl_result.get("scenarioId") or "",
+                "scenarioId": filled.get("scenarioId") or "",
                 "items": len(items),
                 "error": "",
             }
@@ -897,7 +899,14 @@ def api_events_import_excel():
                 playlist_name,
                 err,
             )
-            playlist_report["error"] = str(err) or "не удалось создать плейлист"
+            msg = str(err) or "не удалось создать плейлист"
+            if pl.get("id"):
+                playlist_report["id"] = pl.get("id")
+                msg = (
+                    f"плейлист «{pl.get('name') or playlist_name}» создан, "
+                    f"но ивенты в него не добавлены: {msg}"
+                )
+            playlist_report["error"] = msg
 
     log.info(
         "[excel] шаблон %s: строк=%s создано=%s media upload=%s reuse=%s playlist=%s items=%s",

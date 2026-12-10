@@ -2845,7 +2845,9 @@ async function importEventsFromExcel(file) {
       (playlist.items || 0) + ' элемент(ов).'
     );
   } else if (playlist && playlist.error) {
-    lines.push('Плейлист не создан: ' + playlist.error);
+    lines.push(
+      (playlist.id ? 'Плейлист: ' : 'Плейлист не создан: ') + playlist.error
+    );
   }
   if (skipped.length) lines.push('Пропущено строк: ' + skipped.length + '.');
   if (media.uploaded) lines.push('Загружено медиа в Carrot: ' + media.uploaded + '.');
