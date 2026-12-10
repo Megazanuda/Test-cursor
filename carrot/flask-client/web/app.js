@@ -2844,6 +2844,7 @@ async function importEventsFromExcel(file) {
       'Плейлист «' + (playlist.name || playlistName) + '»: ' +
       (playlist.items || 0) + ' элемент(ов).'
     );
+    if (playlist.error) lines.push('Плейлист: ' + playlist.error);
   } else if (playlist && playlist.error) {
     lines.push(
       (playlist.id ? 'Плейлист: ' : 'Плейлист не создан: ') + playlist.error

@@ -885,13 +885,19 @@ def api_events_import_excel():
                 scenario_name=str(pl.get("name") or playlist_name),
             )
             items = filled.get("items") or []
+            failed_items = filled.get("failed") or []
             playlist_report = {
                 "ok": True,
                 "name": pl.get("name") or playlist_name,
                 "id": pl.get("id") or "",
                 "scenarioId": filled.get("scenarioId") or "",
                 "items": len(items),
-                "error": "",
+                "error": (
+                    f"не добавлено в плейлист: {len(failed_items)} "
+                    f"(первая ошибка: {failed_items[0].get('error')})"
+                    if failed_items
+                    else ""
+                ),
             }
         except Exception as err:  # noqa: BLE001
             log.warning(

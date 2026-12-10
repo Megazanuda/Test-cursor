@@ -2963,7 +2963,13 @@ class CarrotClient:
         scenario_name: Optional[str] = None,
         scenario_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Добавить ивенты в плейлист как элементы истории (WS CreateScenarioItem)."""
+        """
+        Добавить ивенты в плейлист как элементы сценария.
+
+        Guide V.3: PUT /stories/create { playlistId, name, position } и
+        PUT /items/create { storyId, name, eventId, position }.
+        WS (AddScenario / CreateScenarioItem) — только если REST-путей нет (404/405).
+        """
         pl_id = str(playlist_id or "").strip()
         if not pl_id:
             raise ValueError("playlist_id обязателен")
@@ -2977,6 +2983,12 @@ class CarrotClient:
                     sc_name = str(pl.get("name") or pl.get("Name") or "").strip() or None
             except Exception:  # noqa: BLE001
                 sc_id = None
+
+        rest = self._fill_playlist_via_rest(
+            pl_id, events, scenario_name=sc_name or "Import", scenario_id=sc_id
+        )
+        if rest is not None:
+            return rest
         return fill_playlist_events_via_ws(
             self.ws_url,
             self.login,
@@ -2988,6 +3000,84 @@ class CarrotClient:
         )
 
     attachEventsToPlaylist = attach_events_to_playlist
+
+    def _fill_playlist_via_rest(
+        self,
+        playlist_id: str,
+        events: list[dict[str, Any]],
+        *,
+        scenario_name: str,
+        scenario_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        REST-наполнение плейлиста. None — на сервере нет /stories/create
+        (старый API), тогда вызывающий уходит на WS.
+        """
+        new_story = not scenario_id
+        sc_id = str(scenario_id or "").strip()
+        if new_story:
+            r = self._try_once(
+                "PUT",
+                "/stories/create",
+                {"playlistId": playlist_id, "name": scenario_name, "position": 0},
+            )
+            if not r["ok"]:
+                if r.get("httpStatus") in (404, 405):
+                    return None
+                err = r.get("error")
+                raise CarrotError(
+                    "Не удалось создать сценарий в плейлисте: "
+                    + (str(err) if err else "ошибка сервера")
+                )
+            sc_id = self._playlist_id_from_payload(r.get("data"))
+            if not sc_id:
+                raise CarrotError("Сервер не вернул id созданного сценария")
+
+        items: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+        for ev in events or []:
+            eid = str((ev or {}).get("id") or "").strip()
+            if not eid:
+                continue
+            name = str((ev or {}).get("name") or eid).strip() or eid
+            # В новый (пустой) сценарий — по порядку; в существующий — в конец.
+            position = len(items) if new_story else -1
+            r = self._try_once(
+                "PUT",
+                "/items/create",
+                {
+                    "storyId": sc_id,
+                    "name": name,
+                    "eventId": eid,
+                    "position": position,
+                },
+            )
+            if not r["ok"]:
+                if not items and not failed and r.get("httpStatus") in (404, 405):
+                    if new_story:
+                        raise CarrotError(
+                            "Сценарий создан, но сервер не поддерживает /items/create"
+                        )
+                    return None
+                failed.append(
+                    {"eventId": eid, "name": name, "error": str(r.get("error") or "")}
+                )
+                continue
+            item_id = self._playlist_id_from_payload(r.get("data"))
+            items.append({"id": item_id, "eventId": eid, "name": name})
+
+        if failed and not items:
+            raise CarrotError(
+                "Не удалось добавить ивенты в плейлист: " + failed[0]["error"]
+            )
+        return {
+            "playlistId": playlist_id,
+            "scenarioId": sc_id,
+            "scenarioName": scenario_name,
+            "items": items,
+            "failed": failed,
+            "via": "rest",
+        }
 
     def create_playlist_with_events(
         self,
