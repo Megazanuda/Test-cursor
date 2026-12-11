@@ -96,6 +96,8 @@
               <p class="lede" id="eventsHint">Выбери источник слева</p>
             </div>
             <div class="pane-actions">
+              <button type="button" class="btn primary sm" id="playlistCreateBtn" hidden
+                title="Создать ивенты в этом плейлисте">Создать</button>
               <button type="button" class="btn ghost sm" id="reloadPlaylists"
                 title="Обновить с сервера" aria-label="Обновить с сервера">Обновить информацию</button>
               <button type="button" class="btn ghost sm" id="loadAllBtn" hidden
@@ -149,10 +151,12 @@
       <section class="section-create" id="sectionCreate" hidden>
         <div class="pane-head">
           <div class="pane-title">
-            <h2>Создание ивентов</h2>
+            <h2 id="createTitle">Создание ивентов</h2>
             <p class="lede" id="createHint">Вручную или Excel: имя | переменные | External id. Media — имя файла.</p>
           </div>
           <div class="pane-actions">
+            <button type="button" class="btn ghost sm" id="createCancelPlaylistBtn" hidden
+              title="Выйти из создания в плейлист">Отменить для плейлиста</button>
             <button type="button" class="btn ghost sm" id="createAddBtn">+ ивент</button>
             <button type="button" class="btn ghost sm" id="mediaUploadBtn"
               title="Загрузить файл в медиабиблиотеку Carrot">Загрузить медиа</button>

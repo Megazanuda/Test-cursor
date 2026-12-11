@@ -102,7 +102,10 @@ const state = {
   mediaHint: '',
   createForms: [blankCreateForm()],
   createSelectedIds: [],
-  createAnchorId: null
+  createAnchorId: null,
+  // Если задано — новые ивенты (форма / Excel) кладутся в этот плейлист.
+  createForPlaylistId: null,
+  createForPlaylistName: ''
 };
 
 const el = {
@@ -125,6 +128,7 @@ const el = {
   playlistList: document.getElementById('playlistList'),
   playlistEmpty: document.getElementById('playlistEmpty'),
   reloadPlaylists: document.getElementById('reloadPlaylists'),
+  playlistCreateBtn: document.getElementById('playlistCreateBtn'),
   eventsTitle: document.getElementById('eventsTitle'),
   eventsHint: document.getElementById('eventsHint'),
   loadAllBtn: document.getElementById('loadAllBtn'),
@@ -136,7 +140,9 @@ const el = {
   eventsBody: document.getElementById('eventsBody'),
   eventsEmpty: document.getElementById('eventsEmpty'),
   colsMenuBody: document.getElementById('colsMenuBody'),
+  createTitle: document.getElementById('createTitle'),
   createHint: document.getElementById('createHint'),
+  createCancelPlaylistBtn: document.getElementById('createCancelPlaylistBtn'),
   createList: document.getElementById('createList'),
   createAddBtn: document.getElementById('createAddBtn'),
   createRemoveBtn: document.getElementById('createRemoveBtn'),
@@ -662,6 +668,62 @@ function sortedFilteredRows() {
   return list;
 }
 
+function updatePlaylistCreateBtn() {
+  if (!el.playlistCreateBtn) return;
+  const show = state.view === 'playlist' && !!state.playlistId && state.section === 'events';
+  el.playlistCreateBtn.hidden = !show;
+}
+
+function updateCreatePlaylistUi() {
+  const forPl = !!state.createForPlaylistId;
+  const plName = state.createForPlaylistName || state.createForPlaylistId || '';
+  if (el.createTitle) {
+    el.createTitle.textContent = forPl
+      ? ('Создание в плейлист «' + plName + '»')
+      : 'Создание ивентов';
+  }
+  if (el.createHint) {
+    el.createHint.textContent = forPl
+      ? ('Новые ивенты попадут в плейлист «' + plName +
+        '». Можно создать вручную или через Excel. «Отменить для плейлиста» — выйти из этого режима.')
+      : 'Вручную или Excel: имя | переменные | External id. Media — имя файла.';
+  }
+  if (el.createCancelPlaylistBtn) {
+    el.createCancelPlaylistBtn.hidden = !forPl;
+  }
+  if (el.createSubmitBtn) {
+    el.createSubmitBtn.textContent = forPl ? 'Создать в плейлист' : 'Создать ивент';
+  }
+  // В режиме плейлиста имя нового плейлиста в Excel не нужно.
+  if (el.excelPlaylistModeAuto && el.excelPlaylistModeManual) {
+    const field = document.querySelector('.excel-playlist-field');
+    if (field) field.hidden = forPl;
+  }
+}
+
+function startCreateForPlaylist(pl) {
+  if (!pl || !pl.id) return;
+  state.createForPlaylistId = String(pl.id);
+  state.createForPlaylistName = String(pl.name || pl.id);
+  setSection('create');
+}
+
+function cancelCreateForPlaylist() {
+  const plId = state.createForPlaylistId;
+  const plName = state.createForPlaylistName;
+  state.createForPlaylistId = null;
+  state.createForPlaylistName = '';
+  updateCreatePlaylistUi();
+  if (plId) {
+    selectPlaylist({ id: plId, name: plName }).catch(function (err) {
+      showError('Не удалось открыть плейлист', err);
+      setSection('events');
+    });
+  } else {
+    setSection('events');
+  }
+}
+
 function setSection(section) {
   state.section = section === 'create' ? 'create' : 'events';
   // Строго один раздел на экране.
@@ -669,6 +731,8 @@ function setSection(section) {
   el.sectionCreate.hidden = state.section !== 'create';
   el.tabEvents.classList.toggle('active', state.section === 'events');
   el.tabCreate.classList.toggle('active', state.section === 'create');
+  updatePlaylistCreateBtn();
+  updateCreatePlaylistUi();
   if (state.section === 'create') {
     renderCreateForms();
     ensureTemplatesLoaded(false).then(function () {
@@ -708,6 +772,7 @@ function updateScopeButtons() {
   const onAll = state.view === 'all' && state.section === 'events';
   el.loadAllBtn.hidden = !(onAll && state.allEventsScope === 'recent');
   el.loadRecentBtn.hidden = !(onAll && state.allEventsScope === 'all');
+  updatePlaylistCreateBtn();
 }
 
 function renderPlaylists() {
@@ -1425,6 +1490,9 @@ async function selectAllEvents(opts) {
   state.view = 'all';
   state.playlistId = null;
   state.playlistName = '';
+  // Выход из «Все ивенты» снимает режим создания в конкретный плейлист.
+  state.createForPlaylistId = null;
+  state.createForPlaylistName = '';
   clearSelection();
   setSection('events');
   renderPlaylists();
@@ -1736,15 +1804,30 @@ function updateCreateActions() {
   const ready = state.createForms.filter(function (f) {
     return f.templateId && createFormHasName(f);
   }).length;
+  const forPl = !!state.createForPlaylistId;
+  const plName = state.createForPlaylistName || state.createForPlaylistId || '';
   el.createRemoveBtn.disabled = n === 0;
   el.createRemoveBtn.textContent = n > 1 ? ('Удалить выбранные (' + n + ')') : 'Удалить выбранные';
   el.createClearBtn.disabled = state.createForms.length === 0;
   el.createSubmitBtn.disabled = ready === 0;
-  el.createSubmitBtn.textContent = ready > 1 ? ('Создать (' + ready + ')') : 'Создать';
+  if (forPl) {
+    el.createSubmitBtn.textContent = ready > 1
+      ? ('Создать в плейлист (' + ready + ')')
+      : 'Создать в плейлист';
+  } else {
+    el.createSubmitBtn.textContent = ready > 1 ? ('Создать (' + ready + ')') : 'Создать ивент';
+  }
   el.createHint.style.whiteSpace = 'pre-line';
-  el.createHint.textContent = n > 1
-    ? ('Выбрано: ' + n + '. Правки имени и шаблона — сразу у всех.')
-    : 'Вручную (+ ивент) или Excel: имя | переменные | External id. Media — имя файла.';
+  if (n > 1) {
+    el.createHint.textContent = 'Выбрано: ' + n + '. Правки имени и шаблона — сразу у всех.';
+  } else if (forPl) {
+    el.createHint.textContent =
+      'Новые ивенты попадут в плейлист «' + plName +
+      '». Можно создать вручную или через Excel. «Отменить для плейлиста» — выйти из этого режима.';
+  } else {
+    el.createHint.textContent =
+      'Вручную (+ ивент) или Excel: имя | переменные | External id. Media — имя файла.';
+  }
 }
 
 async function ensureTemplatesLoaded(force) {
@@ -2110,23 +2193,52 @@ async function submitCreateForms() {
   }
 
   el.createSubmitBtn.disabled = true;
+  const targetPlaylistId = state.createForPlaylistId;
+  const targetPlaylistName = state.createForPlaylistName;
   try {
+    const body = {
+      events: payload,
+      autoName: isAutoNameEnabled()
+    };
+    if (targetPlaylistId) body.playlistId = targetPlaylistId;
     const data = await withLoading(
-      'Создание ивентов…',
+      targetPlaylistId ? 'Создание в плейлист…' : 'Создание ивентов…',
       function () {
-        return api('POST', '/api/events/create', {
-          events: payload,
-          autoName: isAutoNameEnabled()
-        });
+        return api('POST', '/api/events/create', body);
       },
-      'К созданию: ' + payload.length
+      targetPlaylistId
+        ? ('Плейлист «' + (targetPlaylistName || targetPlaylistId) + '» · ' + payload.length)
+        : ('К созданию: ' + payload.length)
     );
     const created = (data && data.created) ? data.created : [];
-    showSuccess('Ивенты созданы', 'Создано: ' + created.length + '.');
+    const playlist = (data && data.playlist) ? data.playlist : null;
+    var msg = 'Создано: ' + created.length + '.';
+    if (targetPlaylistId) {
+      if (playlist && playlist.ok) {
+        msg += '\nВ плейлист «' + (targetPlaylistName || targetPlaylistId) +
+          '»: ' + (playlist.items || 0) + ' элемент(ов).';
+        if (playlist.error) msg += '\n' + playlist.error;
+      } else if (playlist && playlist.error) {
+        msg += '\nВ плейлист не добавлено: ' + playlist.error;
+      }
+    }
+    if (targetPlaylistId && playlist && playlist.error && !(playlist.items > 0)) {
+      showWarning('Ивенты созданы с замечаниями', msg);
+    } else {
+      showSuccess('Ивенты созданы', msg);
+    }
     state.createForms = [blankCreateForm()];
     setCreateSelection([], null);
     renderCreateForms();
-    await refreshEventsView();
+    if (targetPlaylistId) {
+      // Остаёмся в режиме плейлиста и показываем обновлённый список.
+      state.view = 'playlist';
+      state.playlistId = targetPlaylistId;
+      state.playlistName = targetPlaylistName || targetPlaylistId;
+      await selectPlaylist({ id: targetPlaylistId, name: targetPlaylistName });
+    } else {
+      await refreshEventsView();
+    }
   } catch (err) {
     showError('Не удалось создать ивенты', err);
     setStatus('ошибка создания', 'err');
@@ -2147,6 +2259,22 @@ el.connectForm.addEventListener('submit', function (e) {
 
 el.tabEvents.addEventListener('click', function () { setSection('events'); });
 el.tabCreate.addEventListener('click', function () { setSection('create'); });
+if (el.playlistCreateBtn) {
+  el.playlistCreateBtn.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    if (!state.playlistId) {
+      showWarning('Нужен плейлист', 'Сначала открой плейлист слева.');
+      return;
+    }
+    startCreateForPlaylist({ id: state.playlistId, name: state.playlistName });
+  });
+}
+if (el.createCancelPlaylistBtn) {
+  el.createCancelPlaylistBtn.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    cancelCreateForPlaylist();
+  });
+}
 
 el.allEventsBtn.addEventListener('click', function () { selectAllEvents(); });
 el.sideToggleBtn.addEventListener('click', function () {
@@ -2768,12 +2896,18 @@ async function importEventsFromExcel(file) {
     showWarning('Нужен шаблон', 'Сначала выбери шаблон в диалоге импорта Excel.');
     return;
   }
-  var playlistName;
-  try {
-    playlistName = resolveExcelPlaylistName();
-  } catch (nameErr) {
-    showWarning('Имя плейлиста', nameErr.message || String(nameErr));
-    return;
+  const targetPlaylistId = state.createForPlaylistId;
+  const targetPlaylistName = state.createForPlaylistName;
+  var playlistName = '';
+  if (!targetPlaylistId) {
+    try {
+      playlistName = resolveExcelPlaylistName();
+    } catch (nameErr) {
+      showWarning('Имя плейлиста', nameErr.message || String(nameErr));
+      return;
+    }
+  } else {
+    playlistName = targetPlaylistName || targetPlaylistId;
   }
   const folderLabel = getMediaFolderLabel();
   if (el.excelImportDialog && el.excelImportDialog.open) {
@@ -2793,7 +2927,12 @@ async function importEventsFromExcel(file) {
       fd.append('file', file, file.name);
       fd.append('templateId', templateId);
       fd.append('autoName', isAutoNameEnabled() ? '1' : '0');
-      fd.append('playlistName', playlistName);
+      if (targetPlaylistId) {
+        fd.append('playlistId', targetPlaylistId);
+        if (targetPlaylistName) fd.append('playlistName', targetPlaylistName);
+      } else {
+        fd.append('playlistName', playlistName);
+      }
       mediaFiles.forEach(function (mf) {
         fd.append('mediaFiles', mf, mf.name);
       });
@@ -2805,7 +2944,9 @@ async function importEventsFromExcel(file) {
           'Импорт Excel',
           pct < 100
             ? (what + ': ' + pct + '%')
-            : 'Создаю ивенты, плейлист и загружаю медиа…'
+            : (targetPlaylistId
+              ? 'Создаю ивенты и добавляю в плейлист…'
+              : 'Создаю ивенты, плейлист и загружаю медиа…')
         );
       });
       const text = res.text;
@@ -2869,7 +3010,16 @@ async function importEventsFromExcel(file) {
   }
   if (created.length) {
     try { await loadPlaylists(); } catch (e) { /* ignore */ }
-    await refreshEventsView();
+    if (targetPlaylistId) {
+      state.view = 'playlist';
+      state.playlistId = targetPlaylistId;
+      state.playlistName = targetPlaylistName || targetPlaylistId;
+      await selectPlaylist({ id: targetPlaylistId, name: targetPlaylistName });
+    } else if (playlist && playlist.ok && playlist.id) {
+      await selectPlaylist({ id: playlist.id, name: playlist.name || playlistName });
+    } else {
+      await refreshEventsView();
+    }
   }
   return json;
 }
