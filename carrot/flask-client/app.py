@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -597,9 +598,60 @@ def api_events_create():
             "",
         )
 
+    playlist_id = ""
+    if isinstance(body, dict):
+        playlist_id = str(
+            body.get("playlistId") or body.get("playlist_id") or ""
+        ).strip()
+
     client = ensure_client()
     result = client.create_events(events, auto_name=auto_name)
-    return jsonify({"ok": True, "created": result.get("created") or []})
+    created = result.get("created") or []
+    playlist_report: dict[str, Any] = {
+        "ok": False,
+        "id": playlist_id,
+        "items": 0,
+        "error": "",
+    }
+    if playlist_id and created:
+        try:
+            filled = client.attach_events_to_playlist(
+                playlist_id,
+                [
+                    {
+                        "id": str(c.get("id") or ""),
+                        "name": str(c.get("name") or ""),
+                    }
+                    for c in created
+                    if c and c.get("id")
+                ],
+            )
+            items = filled.get("items") or []
+            failed = filled.get("failed") or []
+            playlist_report = {
+                "ok": True,
+                "id": playlist_id,
+                "scenarioId": filled.get("scenarioId") or "",
+                "items": len(items),
+                "error": (
+                    f"не добавлено: {len(failed)} "
+                    f"(первая ошибка: {failed[0].get('error')})"
+                    if failed
+                    else ""
+                ),
+            }
+        except Exception as err:  # noqa: BLE001
+            log.warning(
+                "[create] не удалось положить ивенты в плейлист %s: %s",
+                playlist_id,
+                err,
+            )
+            playlist_report["error"] = str(err) or "не удалось добавить в плейлист"
+
+    payload: dict[str, Any] = {"ok": True, "created": created}
+    if playlist_id:
+        payload["playlist"] = playlist_report
+    return jsonify(payload)
 
 
 @app.post("/api/settings/check-media-folder")
@@ -754,6 +806,18 @@ def api_events_import_excel():
             "on",
         )
 
+    playlist_name = (
+        request.form.get("playlistName")
+        or request.form.get("playlist_name")
+        or ""
+    ).strip()
+    existing_playlist_id = (
+        request.form.get("playlistId")
+        or request.form.get("playlist_id")
+        or request.form.get("existingPlaylistId")
+        or ""
+    ).strip()
+
     raw = upload.read()
     try:
         rows = read_excel_rows(raw)
@@ -843,13 +907,97 @@ def api_events_import_excel():
 
     result = client.create_events(events, auto_name=auto_name)
     created = result.get("created") or []
+
+    template_name = str(template.get("name") or "").strip()
+    if not playlist_name and not existing_playlist_id:
+        # Автоимя на сервере (UTC), если клиент не прислал своё.
+        stamp = datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M")
+        playlist_name = (
+            f"{template_name} {stamp}".strip()
+            if template_name
+            else f"Excel {stamp}"
+        )
+
+    playlist_report: dict[str, Any] = {
+        "ok": False,
+        "name": playlist_name,
+        "id": existing_playlist_id,
+        "items": 0,
+        "error": "",
+    }
+    if created:
+        pl: dict[str, Any] = {}
+        try:
+            if existing_playlist_id:
+                pl = {
+                    "id": existing_playlist_id,
+                    "name": playlist_name or existing_playlist_id,
+                }
+                try:
+                    got = client.get_playlist(existing_playlist_id) or {}
+                    if isinstance(got, dict) and (got.get("name") or got.get("Name")):
+                        pl["name"] = str(got.get("name") or got.get("Name"))
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                pl = client.create_playlist(playlist_name)
+            filled = client.attach_events_to_playlist(
+                str(pl.get("id") or ""),
+                [
+                    {
+                        "id": str(c.get("id") or ""),
+                        "name": str(c.get("name") or ""),
+                    }
+                    for c in created
+                    if c and c.get("id")
+                ],
+                scenario_name=str(pl.get("name") or playlist_name or "Import"),
+            )
+            items = filled.get("items") or []
+            failed_items = filled.get("failed") or []
+            playlist_report = {
+                "ok": True,
+                "name": pl.get("name") or playlist_name or existing_playlist_id,
+                "id": pl.get("id") or existing_playlist_id,
+                "scenarioId": filled.get("scenarioId") or "",
+                "items": len(items),
+                "error": (
+                    f"не добавлено в плейлист: {len(failed_items)} "
+                    f"(первая ошибка: {failed_items[0].get('error')})"
+                    if failed_items
+                    else ""
+                ),
+            }
+        except Exception as err:  # noqa: BLE001
+            log.warning(
+                "[excel] плейлист «%s» не создан/не наполнен: %s",
+                playlist_name or existing_playlist_id,
+                err,
+            )
+            msg = str(err) or "не удалось создать плейлист"
+            if pl.get("id"):
+                playlist_report["id"] = pl.get("id")
+                if existing_playlist_id:
+                    msg = (
+                        f"ивенты созданы, но не добавлены в плейлист "
+                        f"«{pl.get('name') or existing_playlist_id}»: {msg}"
+                    )
+                else:
+                    msg = (
+                        f"плейлист «{pl.get('name') or playlist_name}» создан, "
+                        f"но ивенты в него не добавлены: {msg}"
+                    )
+            playlist_report["error"] = msg
+
     log.info(
-        "[excel] шаблон %s: строк=%s создано=%s media upload=%s reuse=%s",
-        template.get("name") or template_id,
+        "[excel] шаблон %s: строк=%s создано=%s media upload=%s reuse=%s playlist=%s items=%s",
+        template_name or template_id,
         len(drafts),
         len(created),
         media_report.get("uploaded"),
         media_report.get("reused"),
+        playlist_report.get("id") or playlist_report.get("error") or "-",
+        playlist_report.get("items"),
     )
     return jsonify(
         {
@@ -859,8 +1007,9 @@ def api_events_import_excel():
             "headerSkipped": parsed["headerSkipped"],
             "variableNames": parsed["variableNames"],
             "templateId": template_id,
-            "templateName": template.get("name") or "",
+            "templateName": template_name,
             "media": media_report,
+            "playlist": playlist_report,
         }
     )
 
